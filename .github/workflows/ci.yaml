@@ -5,6 +5,8 @@ on:
     branches:
       - main
   pull_request:
+  # The release workflow runs the same checks on the commit it releases.
+  workflow_call:
 
 jobs:
   check:

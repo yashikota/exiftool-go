@@ -2,3 +2,5 @@
 *.pdf binary
 *.jpg binary
 *.wasm binary
+# Bundled build outputs are checked against the hashes in manifest.json.
+internal/wasmperl/assets/* binary

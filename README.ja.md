@@ -1,130 +1,117 @@
 # exiftool-go
 
-WebAssemblyで動作するPure GoのExifToolラッパー
+[English](README.md)
 
-[zeroperl](https://github.com/6over3/zeroperl)（PerlをWebAssemblyにコンパイルしたもの）と[wazero](https://github.com/tetratelabs/wazero)（Pure GoのWebAssemblyランタイム）を使用して、外部依存なしでExifTool機能を提供します。
+本物の [ExifTool](https://exiftool.org/) を Go から使うためのライブラリと CLI です。ホストに Perl・ExifTool・cgo は不要です。
+
+ExifTool と Perl を [zeroperl](https://github.com/6over3/zeroperl) で WebAssembly にコンパイルし、Pure Go のランタイム [wazero](https://github.com/tetratelabs/wazero) でプロセス内で実行します。メタデータの解析と書き込みは ExifTool 自身が行うので、対応形式や挙動は ExifTool と同じです。
 
 <img width="1915" height="910" alt="exiftool-go" src="https://github.com/user-attachments/assets/858cac94-806a-4acb-9145-bb1b0a99cd39" />
 
-## 特徴
+- Pure Go。Go が動く環境ならクロスコンパイル可能
+- WebAssembly モジュールを埋め込んだ単一バイナリ
+- 同梱バージョンは [`internal/wasmperl/assets/manifest.json`](internal/wasmperl/assets/manifest.json) に記録（現在 ExifTool 13.59、Perl 5.42.0）
 
-- **Pure Go**: CGO不要、クロスコンパイルが簡単
-- **シングルバイナリ**: WebAssemblyモジュールが埋め込まれているため、1つのバイナリで配布可能
-- **フル機能のExifTool**: 本物のExifTool（v13.42）を使用し、すべてのメタデータ形式（EXIF、IPTC、XMP、ICCなど）をサポート
-- **外部依存なし**: システムにPerlやExifToolをインストールする必要なし
-
-## CLI使用方法
-
-[Releases](https://github.com/yashikota/exiftool-go/releases) からバイナリをダウンロード
-
-もしくは  
-
-```bash
-go install github.com/yashikota/exiftool-go@latest
-```
-
-```bash
-# メタデータ読み取り
-exiftool-go photo.jpg
-
-# JSON出力
-exiftool-go -json photo.jpg
-exiftool-go -j photo.jpg
-
-# 複数ファイル
-exiftool-go photo1.jpg photo2.jpg
-
-# ExifTool互換の読み取りオプション
-exiftool-go -ver
-exiftool-go -s -FileType photo.jpg
-exiftool-go -G -FileType photo.jpg
-exiftool-go -a photo.jpg
-
-# PDFメタデータを書き込み（上書き）
-exiftool-go -Author="Test Author" -Title="Test Title" document.pdf
-
-# _originalバックアップを作らずPDFメタデータを書き込み
-exiftool-go -overwrite_original -Author="Test Author" document.pdf
-
-# PDFメタデータを別ファイルへ書き込み
-exiftool-go -o output.pdf -Author="Test Author" -Title="Test Title" document.pdf
-```
-
-CLIは同梱したExifToolアプリケーションスクリプトへ委譲するため、`-tagsFromFile`、`-r`、`-ext`、`-if`、`-execute`、`-stay_open`、`-TAG`、`--TAG`、`-TAG=value` などのExifToolコマンドラインオプションはExifTool自身が処理します。
-
-## ライブラリ使用方法
+## ライブラリ
 
 ```sh
 go get github.com/yashikota/exiftool-go
 ```
 
 ```go
-package main
+ctx := context.Background()
 
-import (
-    "fmt"
-    "log"
-
-    "github.com/yashikota/exiftool-go/pkg/exiftool"
-)
-
-func main() {
-    // ExifToolインスタンスを作成
-    et, err := exiftool.New()
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer et.Close()
-
-    // 画像からメタデータを読み取り
-    metadata, err := et.ReadMetadata("photo.jpg")
-    if err != nil {
-        log.Fatal(err)
-    }
-
-    // メタデータを表示
-    for key, value := range metadata {
-        fmt.Printf("%s: %v\n", key, value)
-    }
+eng, err := exiftool.New(ctx, exiftool.Config{})
+if err != nil {
+	log.Fatal(err)
 }
+defer eng.Close()
+
+// 読み取り
+doc, err := eng.ReadFile(ctx, "photo.jpg", exiftool.ReadOptions{})
+if err != nil {
+	log.Fatal(err) // ExifTool が処理できなかった場合は *exiftool.Error
+}
+for _, tag := range doc.Tags {
+	fmt.Printf("[%s] %s = %s\n", tag.Group1, tag.Name, tag)
+}
+if model, ok := doc.Get("EXIF:Model"); ok {
+	fmt.Println(model.String())
+}
+
+// 別ファイルに書き出し
+res, err := eng.WriteFile(ctx, "photo.jpg", "out.jpg", []exiftool.Edit{
+	exiftool.Set("XMP:Subject", []string{"alpha, beta", "gamma"}),
+	exiftool.Set("Artist", "Me"),
+	exiftool.Delete("GPS:all"),
+}, exiftool.WriteOptions{})
+
+// その場で更新
+res, err = eng.UpdateFile(ctx, "photo.jpg", []exiftool.Edit{exiftool.Add("XMP:Subject", "delta")}, exiftool.WriteOptions{})
+fmt.Println(res.Changed, res.Warnings)
 ```
 
-## API
+### 読み取り
 
-- `New() (*ExifTool, error)`
+`ReadFile` は `Document` を返します。
 
-    新しいExifToolインスタンスを作成します。使用後はCloseを呼び出してください。
+- `Tags` はファイル内の出現順です。各 `Tag` は `Name`、グループ（`EXIF` などの `Group0`、`ExifIFD` などの `Group1`）、`Value` を持ちます。異なるグループの同名タグはすべて残り、`Key` で区別できます。
+- `Value` はデータの構造を保ちます。`string`、`json.Number`（精度を落とさない数値）、リストは `[]any`、構造体は `map[string]any`（`ReadOptions.Struct`）、バイナリは `Binary` です。表示用には `Tag.String()` と `Tag.Strings()` を使います。
+- `File` はホスト上のファイル名・サイズ・モード・更新日時です。
+- `Warnings` と `Errors` は ExifTool の診断です。タグの選択とは独立に収集され、エラーがあれば部分的な `Document` と一緒に `*exiftool.Error` も返ります。
 
-- `NewWithContext(ctx context.Context) (*ExifTool, error)`
+`ReadOptions` ではタグの選択（`Tags`・`Exclude`。ExifTool のグループ指定やワイルドカードが使えます）、機械処理向けの値（`Raw`、`-n` 相当）、バイナリデータ（`Binary`）、構造体（`Struct`）を指定できます。その他の [ExifTool API オプション](https://exiftool.org/ExifTool.html#Options) は `APIOptions` で渡せます。
 
-    指定したコンテキストで新しいExifToolインスタンスを作成します。
+### 書き込み
 
-- `(*ExifTool) Close() error`
+編集は指定順に適用されます。`Set`・`Delete`・`Add`・`Remove`（後の 2 つはリストの要素操作）があります。値には文字列、数値、真偽値、`time.Time`、バイナリ用の `[]byte`、リスト用のスライス、構造体用の map を使えます。
 
-    ExifToolインスタンスに関連するすべてのリソースを解放します。
+- `WriteFile(src, dst)` は `src` を変更しません。`Overwrite` を指定しない限り `dst` が既に存在するとエラーです。
+- `UpdateFile(path)` はファイルをその場で更新します。変更がなければファイルには触れません。
+- ExifTool は出力先と同じディレクトリのステージングファイルに直接書き込み、同期後にリネームで置き換えます。新しいファイルが完全な形で置かれるか、元のファイルがそのまま残るかのどちらかです。データ全体をメモリに載せることもありません。
+- ExifTool が変更すべきものを見つけなかった場合（JPEG に PDF タグを指定した場合など）、`WriteResult.Changed` は false です。警告は `WriteResult.Warnings` に入ります。
+- `PreserveModTime` で元ファイルの更新日時を保持します（`-P` 相当）。
 
-- `(*ExifTool) Version() (string, error)`
+### Engine
 
-    ExifToolのバージョン文字列を返します。
+- `New` はモジュールを一度だけコンパイルし（数秒）、セッションを起動します。`Config.CacheDir` を指定するとコンパイル結果をディスクに保存し、以降のプロセスは約 1 秒で起動します。
+- `Engine` は並行利用できます。`Config.MaxSessions` で並列に動かす ExifTool インタプリタ数を指定します（既定 1、1 つあたり数十 MiB）。
+- すべての操作は `context.Context` を受け取ります。キャンセルすると ExifTool の実行が中断され、そのセッションは破棄・再生成されます。
+- `Close` は新しい操作を拒否し、実行中の操作を待ってからすべてを解放します。以降の呼び出しは `ErrClosed` を返します。
+- ExifTool はホストの時計を使います（テスト用に `Config.Now` で差し替え可能）。サンドボックスにはタイムゾーンデータベースがないため、ローカル時刻は UTC です。
+- ファイルはコピーせず、本来のファイル名のまま、現在の操作のファイルだけを見せる仮想ファイルシステム経由で ExifTool に渡します。
 
-- `(*ExifTool) ReadMetadata(filePath string) (map[string]any, error)`
+## CLI
 
-    画像ファイルからメタデータを読み取り、マップとして返します。
+[Releases](https://github.com/yashikota/exiftool-go/releases) からバイナリをダウンロードするか、
 
-- `(*ExifTool) WriteMetadata(srcPath string, dstPath string, tags map[string]any) error`
+```sh
+go install github.com/yashikota/exiftool-go/cmd/exiftool-go@latest
+```
 
-    複数のタグを画像ファイルに書き込みます。dstPathが空の場合、元ファイルを直接変更します。
+`exiftool-go` は ExifTool のコマンドラインアプリケーションそのもので、同じ引数を受け付けます。
 
-- `(*ExifTool) SetTag(srcPath string, dstPath string, tag string, value string) error`
+```sh
+exiftool-go photo.jpg
+exiftool-go -j -G photo.jpg
+exiftool-go -overwrite_original -Author="Me" document.pdf
+exiftool-go -o out.pdf -Title="Title" document.pdf
+exiftool-go -r -ext jpg -p '$FileName $DateTimeOriginal' photos/
+exiftool-go -stay_open True -@ -
+```
 
-    単一のタグを画像ファイルに書き込みます。dstPathが空の場合、元ファイルを直接変更します。
+- ホストのファイルシステムがそのまま見え、作業ディレクトリもカレントディレクトリになるため、相対パス・`-@ ARGFILE`・`-stay_open` はネイティブの exiftool と同じように動きます。Windows ではドライブ `C:\` が ExifTool からは `/C` に見えるため、出力中のパスは `/C/Users/...` の形になります。
+- Windows では、明らかにパスである引数を変換します。ドライブからの絶対パス、`-o`・`-tagsFromFile`・`-@` の引数、`-TAG<=FILE`、バックスラッシュを含む既存の相対パスです。標準入力から読む引数ファイルにも同じ変換を行います。ディスク上の引数ファイルではスラッシュ区切りを使ってください。
+- コンパイル済みモジュールはユーザーのキャッシュディレクトリに保存され、2 回目以降は約 1 秒で起動します。保存先は `EXIFTOOL_GO_CACHE_DIR` で変更でき、`off` で無効化できます。
+- `HOME`（ユーザーのホームディレクトリ）と `EXIFTOOL_HOME` を ExifTool に渡すので、そこにある `.ExifTool_config` が使われます。
 
-## 仕組み
+## WebAssembly モジュールのビルド
 
-1. **zeroperl**: Perl 5インタプリタをWASIサポート付きでWebAssemblyにコンパイル
-2. **wazero**: Pure GoのWebAssemblyランタイムを提供
-3. **ExifTool**: Perlモジュール（Image::ExifTool）がzeroperlのWebAssemblyバイナリに同梱
-4. **このライブラリ**: すべてをクリーンなGo APIでラップ
+```sh
+./build/build.sh   # Docker が必要
+```
+
+`exiftool.wasm`、対応する `exiftool` スクリプト、`manifest.json` を `internal/wasmperl/assets` に出力します。3 つのファイルが同じビルドに由来することはテストで検証します。GitHub Actions の "Build WASM" ワークフローでも同じものを生成できます。
 
 ## クレジット
 

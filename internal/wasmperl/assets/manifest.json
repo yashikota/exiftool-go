@@ -1,0 +1,9 @@
+{
+  "exiftool_version": "13.59",
+  "perl_version": "5.42.0",
+  "zeroperl_ref": "c28db5dd4fc9660e67117dfdb9f18a43623f5f3d",
+  "wasi_sdk_version": "27",
+  "binaryen_version": "124",
+  "wasm_sha256": "41cf705935c2c7c9b04be4e49951e73ee39e0673c9ae0c2ad7c71eb321ee8b65",
+  "cli_sha256": "eb4dfef7e1da5297be2669f4ecd02d4d6a04417efb621093b6656fe130f286e5"
+}

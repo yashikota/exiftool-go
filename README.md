@@ -1,131 +1,117 @@
 # exiftool-go
 
-Pure Go ExifTool wrapper powered by WebAssembly.
+[日本語](README.ja.md)
 
-Uses [zeroperl](https://github.com/6over3/zeroperl) (Perl compiled to WebAssembly) and [wazero](https://github.com/tetratelabs/wazero) (pure Go WebAssembly runtime) to provide ExifTool functionality without any external dependencies.
+The real [ExifTool](https://exiftool.org/) for Go, without Perl, ExifTool or cgo on the host.
+
+ExifTool and Perl are compiled to WebAssembly with [zeroperl](https://github.com/6over3/zeroperl) and run inside your process by [wazero](https://github.com/tetratelabs/wazero), a pure Go runtime. Metadata is parsed and written by ExifTool itself, so format support and behavior are ExifTool's.
 
 <img width="1915" height="910" alt="exiftool-go" src="https://github.com/user-attachments/assets/858cac94-806a-4acb-9145-bb1b0a99cd39" />
 
-## Features
+- Pure Go, cross-compiles anywhere Go does
+- Single binary: the module is embedded
+- Bundled versions are recorded in [`internal/wasmperl/assets/manifest.json`](internal/wasmperl/assets/manifest.json) (currently ExifTool 13.59, Perl 5.42.0)
 
-
-- **Pure Go**: No CGO required, easy cross-compilation
-- **Single Binary**: WebAssembly module is embedded, distributable as a single binary
-- **Full ExifTool**: Uses the real ExifTool (v13.42), supporting all metadata formats (EXIF, IPTC, XMP, ICC, etc.)
-- **No External Dependencies**: No need to install Perl or ExifTool on the system
-
-## CLI Usage
-
-Download binary from [Releases](https://github.com/yashikota/exiftool-go/releases)  
-
-or  
-
-```bash
-go install github.com/yashikota/exiftool-go@latest
-```
-
-```bash
-# Read metadata
-exiftool-go photo.jpg
-
-# JSON output
-exiftool-go -json photo.jpg
-exiftool-go -j photo.jpg
-
-# Multiple files
-exiftool-go photo1.jpg photo2.jpg
-
-# ExifTool-compatible read options
-exiftool-go -ver
-exiftool-go -s -FileType photo.jpg
-exiftool-go -G -FileType photo.jpg
-exiftool-go -a photo.jpg
-
-# Write PDF metadata in place
-exiftool-go -Author="Test Author" -Title="Test Title" document.pdf
-
-# Write PDF metadata in place without creating a _original backup
-exiftool-go -overwrite_original -Author="Test Author" document.pdf
-
-# Write PDF metadata to a new file
-exiftool-go -o output.pdf -Author="Test Author" -Title="Test Title" document.pdf
-```
-
-The CLI delegates to the bundled ExifTool application script, so ExifTool command-line options such as `-tagsFromFile`, `-r`, `-ext`, `-if`, `-execute`, `-stay_open`, `-TAG`, `--TAG`, and `-TAG=value` are handled by ExifTool itself.
-
-## Library Usage
+## Library
 
 ```sh
 go get github.com/yashikota/exiftool-go
 ```
 
 ```go
-package main
+ctx := context.Background()
 
-import (
-    "fmt"
-    "log"
-
-    "github.com/yashikota/exiftool-go/pkg/exiftool"
-)
-
-func main() {
-    // Create ExifTool instance
-    et, err := exiftool.New()
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer et.Close()
-
-    // Read metadata from image
-    metadata, err := et.ReadMetadata("photo.jpg")
-    if err != nil {
-        log.Fatal(err)
-    }
-
-    // Print metadata
-    for key, value := range metadata {
-        fmt.Printf("%s: %v\n", key, value)
-    }
+eng, err := exiftool.New(ctx, exiftool.Config{})
+if err != nil {
+	log.Fatal(err)
 }
+defer eng.Close()
+
+// Read
+doc, err := eng.ReadFile(ctx, "photo.jpg", exiftool.ReadOptions{})
+if err != nil {
+	log.Fatal(err) // *exiftool.Error if ExifTool could not process the file
+}
+for _, tag := range doc.Tags {
+	fmt.Printf("[%s] %s = %s\n", tag.Group1, tag.Name, tag)
+}
+if model, ok := doc.Get("EXIF:Model"); ok {
+	fmt.Println(model.String())
+}
+
+// Write a copy
+res, err := eng.WriteFile(ctx, "photo.jpg", "out.jpg", []exiftool.Edit{
+	exiftool.Set("XMP:Subject", []string{"alpha, beta", "gamma"}),
+	exiftool.Set("Artist", "Me"),
+	exiftool.Delete("GPS:all"),
+}, exiftool.WriteOptions{})
+
+// Or update in place
+res, err = eng.UpdateFile(ctx, "photo.jpg", []exiftool.Edit{exiftool.Add("XMP:Subject", "delta")}, exiftool.WriteOptions{})
+fmt.Println(res.Changed, res.Warnings)
 ```
 
-## API
+### Reading
 
-- `New() (*ExifTool, error)`
+`ReadFile` returns a `Document`:
 
-    Creates a new ExifTool instance. Call Close when done.
+- `Tags` in file order. Each `Tag` has its `Name`, its groups (`Group0` such as `EXIF`, `Group1` such as `ExifIFD`) and a `Value`. Duplicate tags from different groups are all kept; `Key` tells them apart.
+- `Value` keeps the structure of the data: `string`, `json.Number` (full precision), `[]any` for lists, `map[string]any` for structures (`ReadOptions.Struct`) and `Binary` for binary data. `Tag.String()` and `Tag.Strings()` format it.
+- `File` holds the host file's name, size, mode and modification time.
+- `Warnings` and `Errors` reported by ExifTool. They are collected independently of the selected tags, and any error is also returned as an `*exiftool.Error` together with the partial document.
 
-- `NewWithContext(ctx context.Context) (*ExifTool, error)`
+`ReadOptions` selects tags (`Tags`, `Exclude`, with ExifTool's group and wildcard syntax), and switches to machine-readable values (`Raw`, like `-n`), binary data (`Binary`) or structures (`Struct`). `APIOptions` passes any other [ExifTool API option](https://exiftool.org/ExifTool.html#Options).
 
-    Creates a new ExifTool instance with the given context.
+### Writing
 
-- `(*ExifTool) Close() error`
+Edits are applied in order: `Set`, `Delete`, `Add` and `Remove` (the last two for list items). Values may be strings, numbers, booleans, `time.Time`, `[]byte` for binary data, slices for lists and maps for structures.
 
-    Releases all resources associated with the ExifTool instance.
+- `WriteFile(src, dst)` never modifies `src`. `dst` must not exist unless `Overwrite` is set.
+- `UpdateFile(path)` modifies the file in place, and leaves it untouched if nothing changes.
+- ExifTool writes into a staging file next to the destination, which is synced and then renamed over it: either the complete new file is in place or the old one is left as it was. Nothing is buffered in memory.
+- `WriteResult.Changed` is false when ExifTool found nothing to change (for example a PDF tag on a JPEG). Warnings are returned in `WriteResult.Warnings`.
+- `PreserveModTime` keeps the source's modification time, like `-P`.
 
-- `(*ExifTool) Version() (string, error)`
+### Engine
 
-    Returns the ExifTool version string.
+- `New` compiles the module once (a few seconds) and starts a session. Set `Config.CacheDir` to keep the compiled module on disk; later processes then start in about a second.
+- An `Engine` is safe for concurrent use. `Config.MaxSessions` sets how many ExifTool interpreters may run in parallel (default 1); each uses tens of MiB.
+- Every operation takes a `context.Context`. Cancellation interrupts ExifTool; the interrupted session is discarded and replaced.
+- `Close` rejects new operations, waits for running ones and releases everything. Later calls return `ErrClosed`.
+- ExifTool sees the host clock (`Config.Now` replaces it, for tests). The sandbox has no time zone database, so local time is UTC.
+- Files are passed to ExifTool in place, under their real name, through a virtual filesystem that only exposes the files of the current operation.
 
-- `(*ExifTool) ReadMetadata(filePath string) (map[string]any, error)`
+## CLI
 
-    Reads metadata from an image file and returns it as a map.
+Download a binary from [Releases](https://github.com/yashikota/exiftool-go/releases) or
 
-- `(*ExifTool) WriteMetadata(srcPath string, dstPath string, tags map[string]any) error`
+```sh
+go install github.com/yashikota/exiftool-go/cmd/exiftool-go@latest
+```
 
-    Writes multiple tags to an image file. If dstPath is empty, the source file is modified in place.
+`exiftool-go` is the ExifTool command-line application and accepts the same arguments:
 
-- `(*ExifTool) SetTag(srcPath string, dstPath string, tag string, value string) error`
+```sh
+exiftool-go photo.jpg
+exiftool-go -j -G photo.jpg
+exiftool-go -overwrite_original -Author="Me" document.pdf
+exiftool-go -o out.pdf -Title="Title" document.pdf
+exiftool-go -r -ext jpg -p '$FileName $DateTimeOriginal' photos/
+exiftool-go -stay_open True -@ -
+```
 
-    Writes a single tag to an image file. If dstPath is empty, the source file is modified in place.
+- The host filesystem is visible as usual and the working directory is the current one, so relative paths, `-@ ARGFILE` and `-stay_open` work as with a native exiftool. On Windows, drive `C:\` appears to ExifTool as `/C`, so paths in ExifTool's output look like `/C/Users/...`.
+- On Windows, paths in arguments are translated when they are clearly paths: drive-absolute paths, operands of `-o`, `-tagsFromFile` and `-@`, `-TAG<=FILE`, and existing relative paths with backslashes. Argument files on stdin get the same treatment; argument files on disk should use forward slashes.
+- The compiled module is cached in the user cache directory, so startup takes about a second after the first run. Set `EXIFTOOL_GO_CACHE_DIR` to move the cache, or to `off` to disable it.
+- `HOME` (the user's home directory) and `EXIFTOOL_HOME` are passed to ExifTool, which looks for its `.ExifTool_config` there.
 
-## How It Works
+## Building the WebAssembly module
 
-1. **zeroperl**: Compiles Perl 5 interpreter to WebAssembly with WASI support
-2. **wazero**: Provides a pure Go WebAssembly runtime
-3. **ExifTool**: Perl module (Image::ExifTool) is bundled in zeroperl's WebAssembly binary
-4. **This library**: Wraps everything in a clean Go API
+```sh
+./build/build.sh   # needs Docker
+```
+
+This builds `exiftool.wasm`, the matching `exiftool` script and `manifest.json` into `internal/wasmperl/assets`. The tests verify that the three files belong to the same build. The "Build WASM" workflow does the same on GitHub Actions.
 
 ## Credits
 

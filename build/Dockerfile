@@ -2,7 +2,7 @@
 #
 # Usage:
 #   docker build -t exiftool-wasm-builder ./build
-#   docker run --rm -v $(pwd)/pkg/exiftool/wasm:/output exiftool-wasm-builder
+#   docker run --rm -v $(pwd)/internal/wasmperl/assets:/output exiftool-wasm-builder
 #
 # Or use the build script:
 #   ./build/build.sh
@@ -116,10 +116,24 @@ ENV STACK_SIZE=${STACK_SIZE} \
 
 RUN /build/repo/pipeline/build-wasm.sh
 
+ARG EXIFTOOL_VERSION=13.59
+ARG PERL_VERSION=5.42.0
+ARG ZEROPERL_REF=c28db5dd4fc9660e67117dfdb9f18a43623f5f3d
+ARG WASI_SDK_VERSION=27
+ARG BINARYEN_VERSION=124
+
+# The module, the matching command-line script and a manifest describing
+# both are produced together, so they can never get out of sync.
 RUN mkdir -p /artifacts && \
-    cp /build/wasm/zeroperl.wasm /artifacts/exiftool.wasm
+    cp /build/wasm/zeroperl.wasm /artifacts/exiftool.wasm && \
+    cp "/build/exiftool-${EXIFTOOL_VERSION}/exiftool" /artifacts/exiftool_cli.pl && \
+    wasm_sha=$(sha256sum /artifacts/exiftool.wasm | cut -d' ' -f1) && \
+    cli_sha=$(sha256sum /artifacts/exiftool_cli.pl | cut -d' ' -f1) && \
+    printf '{\n  "exiftool_version": "%s",\n  "perl_version": "%s",\n  "zeroperl_ref": "%s",\n  "wasi_sdk_version": "%s",\n  "binaryen_version": "%s",\n  "wasm_sha256": "%s",\n  "cli_sha256": "%s"\n}\n' \
+        "$EXIFTOOL_VERSION" "$PERL_VERSION" "$ZEROPERL_REF" "$WASI_SDK_VERSION" "$BINARYEN_VERSION" "$wasm_sha" "$cli_sha" \
+        > /artifacts/manifest.json
 
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 COPY --from=final /artifacts /artifacts
-CMD ["cp", "/artifacts/exiftool.wasm", "/output/exiftool.wasm"]
+CMD ["sh", "-c", "cp /artifacts/exiftool.wasm /artifacts/exiftool_cli.pl /artifacts/manifest.json /output/"]

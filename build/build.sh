@@ -1,9 +1,11 @@
 #!/bin/bash
+# Builds exiftool.wasm, the matching exiftool command-line script and
+# manifest.json into internal/wasmperl/assets.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-OUTPUT_DIR="$PROJECT_DIR/pkg/exiftool/wasm"
+OUTPUT_DIR="$PROJECT_DIR/internal/wasmperl/assets"
 
 PERL_VERSION="${PERL_VERSION:-5.42.0}"
 EXIFTOOL_VERSION="${EXIFTOOL_VERSION:-13.59}"
@@ -18,9 +20,10 @@ docker build \
     -t exiftool-wasm-builder \
     "$SCRIPT_DIR"
 
-echo "Extracting exiftool.wasm..."
+echo "Extracting artifacts..."
 mkdir -p "$OUTPUT_DIR"
 docker run --rm --user "$(id -u):$(id -g)" -v "$OUTPUT_DIR:/output" exiftool-wasm-builder
 
-echo "Done: $OUTPUT_DIR/exiftool.wasm"
-ls -lh "$OUTPUT_DIR/exiftool.wasm"
+echo "Done:"
+ls -lh "$OUTPUT_DIR"
+cat "$OUTPUT_DIR/manifest.json"
