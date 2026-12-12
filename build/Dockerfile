@@ -128,7 +128,7 @@ ARG BINARYEN_VERSION=124
 # both are produced together, so they can never get out of sync.
 RUN mkdir -p /artifacts && \
     cp /build/wasm/zeroperl.wasm /artifacts/exiftool.wasm && \
-    cp "/build/exiftool-${EXIFTOOL_VERSION}/exiftool" /artifacts/exiftool_cli.pl && \
+    cp "/build/native/prefix/bin/exiftool" /artifacts/exiftool_cli.pl && \
     wasm_sha=$(sha256sum /artifacts/exiftool.wasm | cut -d' ' -f1) && \
     cli_sha=$(sha256sum /artifacts/exiftool_cli.pl | cut -d' ' -f1) && \
     printf '{\n  "exiftool_version": "%s",\n  "perl_version": "%s",\n  "zeroperl_ref": "%s",\n  "wasi_sdk_version": "%s",\n  "binaryen_version": "%s",\n  "wasm_sha256": "%s",\n  "cli_sha256": "%s"\n}\n' \

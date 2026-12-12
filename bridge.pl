@@ -93,7 +93,14 @@ sub in_value {
 sub out_value {
     my ($v) = @_;
     my $r = ref $v;
-    return defined $v ? "$v" : '' unless $r;
+    unless ($r) {
+        return '' unless defined $v;
+        my $s = "$v";
+        # Some values keep their terminator (JUMDLabel); the CLI does not
+        # print it, so drop trailing NULs.
+        $s =~ s/\x00+\z//;
+        return $s;
+    }
     return [ map { out_value($_) } @$v ] if $r eq 'ARRAY';
     if ($r eq 'HASH') {
         my %h;

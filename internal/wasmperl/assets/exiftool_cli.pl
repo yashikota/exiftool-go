@@ -89,6 +89,8 @@ sub PrintTagList($@);
 sub PrintErrors($$$);
 sub GetASCII($);
 
+$SIG{INT}  = 'SigInt';  # do cleanup on Ctrl-C
+$SIG{CONT} = 'SigCont'; # (allows break-out of delays)
 END {
     Cleanup();
 }
