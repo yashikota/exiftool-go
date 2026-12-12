@@ -45,6 +45,15 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if err := os.WriteFile(scriptPath, wasmperl.CLIScript, 0o600); err != nil {
 		return 1, err
 	}
+	// A pure-Perl POSIX (strftime/tzset); the XS module does not build
+	// for WASI, so date formatting would silently do nothing without it.
+	perl5lib := filepath.Join(tmpDir, "perl5lib")
+	if err := os.Mkdir(perl5lib, 0o700); err != nil {
+		return 1, err
+	}
+	if err := os.WriteFile(filepath.Join(perl5lib, "POSIX.pm"), wasmperl.POSIXStub(), 0o600); err != nil {
+		return 1, err
+	}
 
 	fsc := wazero.NewFSConfig()
 	for _, m := range hostMounts(tmpDir) {
@@ -91,6 +100,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	// generated code. The exit status goes through a file so that stdout
 	// and stderr stream untouched.
 	code := fmt.Sprintf(`
+BEGIN { unshift @INC, pack("H*", %q); }
 use JSON::PP;
 my $args = JSON::PP->new->utf8->decode(pack("H*", %q));
 utf8::encode($_) for @$args;
@@ -125,7 +135,7 @@ my $exit_code = 0;
 }
 eval { require IO::Handle; STDOUT->flush(); STDERR->flush(); };
 open(my $fh, ">", $exit_path) or die "cannot write exit status: $!"; print $fh $exit_code; close $fh;
-`, hexs(string(argsJSON)), hexs(guestPath(scriptPath)), hexs(guestPath(exitPath)), hexs(guestPath(cwd)))
+`, hexs(guestPath(perl5lib)), hexs(string(argsJSON)), hexs(guestPath(scriptPath)), hexs(guestPath(exitPath)), hexs(guestPath(cwd)))
 
 	if err := inst.Eval(ctx, code); err != nil {
 		if ctx.Err() != nil {

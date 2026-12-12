@@ -559,6 +559,17 @@ func TestBridgeIsolatesRequests(t *testing.T) {
 	}
 }
 
+// DateFormat goes through POSIX::strftime in ExifTool.
+func TestDateFormatOption(t *testing.T) {
+	doc := read(t, filepath.Join("testdata", "test.jpg"), ReadOptions{
+		Tags:       []string{"DateTimeOriginal"},
+		APIOptions: map[string]any{"DateFormat": "%Y/%m/%d"},
+	})
+	if got := get(t, doc, "DateTimeOriginal").String(); got != "2008/05/30" {
+		t.Errorf("DateTimeOriginal = %q", got)
+	}
+}
+
 func TestClose(t *testing.T) {
 	e, err := New(context.Background(), Config{CacheDir: cacheDir})
 	if err != nil {

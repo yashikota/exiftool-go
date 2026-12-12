@@ -35,6 +35,14 @@ var CLIScript []byte
 //go:embed assets/manifest.json
 var manifestJSON []byte
 
+//go:embed posix.pm
+var posixStub []byte
+
+// POSIXStub returns a small pure-Perl POSIX module providing the strftime
+// and tzset functions ExifTool calls. The POSIX XS module does not build
+// for WASI.
+func POSIXStub() []byte { return posixStub }
+
 // Manifest describes how the bundled assets were built.
 type Manifest struct {
 	ExifToolVersion string `json:"exiftool_version"`

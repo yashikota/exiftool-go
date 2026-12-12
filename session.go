@@ -52,6 +52,17 @@ func newSession(ctx context.Context, rt *wasmperl.Runtime, now func() time.Time)
 		os.RemoveAll(tmpDir)
 		return nil, err
 	}
+	// A pure-Perl POSIX (strftime/tzset), since the XS module does not
+	// build for WASI. It is found through @INC below.
+	perl5lib := filepath.Join(scratchDir, "perl5lib")
+	if err := os.Mkdir(perl5lib, 0o700); err != nil {
+		os.RemoveAll(tmpDir)
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(perl5lib, "POSIX.pm"), wasmperl.POSIXStub(), 0o600); err != nil {
+		os.RemoveAll(tmpDir)
+		return nil, err
+	}
 
 	s := &session{fs: newIOFS(emptyDir), tmpDir: tmpDir}
 	fsc := wazero.NewFSConfig().
@@ -70,6 +81,10 @@ func newSession(ctx context.Context, rt *wasmperl.Runtime, now func() time.Time)
 		return nil, err
 	}
 
+	if err := s.eval(ctx, `unshift @INC, "/tmp/perl5lib";`); err != nil {
+		s.close()
+		return nil, fmt.Errorf("configure @INC: %w", err)
+	}
 	if err := s.eval(ctx, bridgeScript); err != nil {
 		s.close()
 		return nil, fmt.Errorf("load bridge: %w", err)

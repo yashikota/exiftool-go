@@ -63,10 +63,12 @@ func TestAssetsMatchManifest(t *testing.T) {
 		t.Errorf("die: err = %v", err)
 	}
 
-	// Modules ExifTool needs at runtime are linked in: POSIX for date
-	// formatting, Storable for Encode, and the Charset and Lang data.
+	// Modules ExifTool needs at runtime are linked in: Storable for
+	// Encode, and the Charset and Lang data. (POSIX's XS does not build
+	// for WASI; a pure-Perl stub is supplied by the callers instead, and
+	// its Time::Piece basis is checked below.)
 	for _, mod := range []string{
-		"POSIX", "Storable", "Encode",
+		"Storable", "Encode",
 		"Image::ExifTool::Charset::MacRoman",
 		"Image::ExifTool::Lang::de",
 	} {
@@ -77,11 +79,11 @@ func TestAssetsMatchManifest(t *testing.T) {
 		}
 	}
 	out.Reset()
-	if err := inst.Eval(ctx, `use POSIX; print POSIX::strftime("%Y-%m-%d", 0, 0, 12, 3, 1, 101);`); err != nil {
+	if err := inst.Eval(ctx, `require Time::Piece; require Time::Local; my $e = Time::Local::timegm(0, 0, 12, 3, 1, 2001); print Time::Piece->gmtime($e)->strftime("%Y-%m-%d");`); err != nil {
 		t.Fatal(err)
 	}
 	if got := out.String(); got != "2001-02-03" {
-		t.Errorf("POSIX::strftime = %q", got)
+		t.Errorf("Time::Piece strftime = %q", got)
 	}
 
 	// The guest sees the host clock.
