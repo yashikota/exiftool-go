@@ -105,7 +105,9 @@ RUN /build/repo/pipeline/prepare-prefix.sh
 FROM wasi-perl AS final
 
 ARG STACK_SIZE=8388608
-ARG INITIAL_MEMORY=33554432
+# Storable and the Charset/Lang data push the needed initial memory
+# past 32 MiB; the linker reports the exact figure when this is too small.
+ARG INITIAL_MEMORY=67108864
 ARG ASYNCIFY=true
 ARG WASM_OPT_FLAGS=""
 
