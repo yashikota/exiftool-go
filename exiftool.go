@@ -30,18 +30,22 @@ import (
 
 // Config configures an Engine. The zero value is ready to use.
 type Config struct {
-	// MaxSessions limits how many operations run in parallel. Each session
-	// is an independent ExifTool interpreter that uses tens of MiB of
-	// memory. Zero means 1.
+	// MaxSessions limits how many operations run ExifTool in parallel. Each
+	// session is an independent ExifTool interpreter. Zero means 1.
 	MaxSessions int
 
+	// MaxMemory limits the memory of each session in bytes. An operation
+	// that needs more fails, and its session is replaced. Zero means the
+	// WebAssembly maximum of 4 GiB.
+	MaxMemory int64
+
 	// CacheDir, if set, stores the compiled module on disk so that later
-	// processes start in milliseconds instead of seconds.
+	// processes start in about a second instead of several.
 	CacheDir string
 
 	// Now overrides the clock ExifTool uses, for example for the "now"
 	// value of date/time tags. Nil uses the host clock. The guest has no
-	// time zone database, so local time is always UTC.
+	// time zone database, so local time is UTC.
 	Now func() time.Time
 }
 
@@ -49,18 +53,33 @@ type Config struct {
 var ErrClosed = errors.New("exiftool: engine is closed")
 
 // Engine runs ExifTool. It is safe for concurrent use.
+//
+// Operations on the same destination path through one Engine are
+// serialized, so concurrent UpdateFile calls on a file do not lose each
+// other's changes. Changes made by other Engines or processes, or through
+// other paths to the same file (hard links), are not coordinated.
 type Engine struct {
 	cfg     Config
 	rt      *wasmperl.Runtime
 	version string
 
-	slots chan struct{} // one token per session that may exist
+	// Operations: counted from the start of a public call to its very end,
+	// including committing files, so that Close can wait for them.
+	mu        sync.Mutex
+	closed    bool
+	done      chan struct{}
+	ops       sync.WaitGroup
+	paths     pathLocks
+	closeOnce sync.Once
+	closeErr  error
 
-	mu     sync.Mutex
-	idle   []*session
-	closed bool
-	done   chan struct{}
-	active sync.WaitGroup
+	// Sessions: at most cap(slots) exist at a time.
+	slots chan struct{}
+	idle  []*session
+
+	// testHookBeforeCommit, if set, runs after ExifTool has produced the
+	// output and before it is committed.
+	testHookBeforeCommit func()
 }
 
 // New compiles the ExifTool module and starts the first session.
@@ -69,7 +88,10 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = 1
 	}
-	rt, err := wasmperl.NewRuntime(ctx, wasmperl.RuntimeConfig{CacheDir: cfg.CacheDir})
+	if cfg.MaxMemory < 0 {
+		return nil, errors.New("exiftool: negative MaxMemory")
+	}
+	rt, err := wasmperl.NewRuntime(ctx, wasmperl.RuntimeConfig{CacheDir: cfg.CacheDir, MaxMemory: cfg.MaxMemory})
 	if err != nil {
 		return nil, fmt.Errorf("exiftool: %w", err)
 	}
@@ -79,7 +101,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 		slots: make(chan struct{}, cfg.MaxSessions),
 		done:  make(chan struct{}),
 	}
-	s, err := e.newSession(ctx)
+	s, err := newSession(ctx, rt, cfg.Now)
 	if err != nil {
 		rt.Close(context.Background())
 		return nil, fmt.Errorf("exiftool: start session: %w", err)
@@ -92,51 +114,50 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 // Version returns the version of the bundled ExifTool, e.g. "13.59".
 func (e *Engine) Version() string { return e.version }
 
-// Close stops accepting new operations, waits for running ones to finish and
-// releases all resources. Cancel the contexts of running operations to make
-// Close return sooner. Close is idempotent.
+// Close stops accepting new operations, waits for running ones to finish,
+// including writing their files, and releases all resources. Cancel the
+// contexts of running operations to make Close return sooner. Close may be
+// called any number of times, concurrently; every call returns once the
+// engine is fully closed, with the same result.
 func (e *Engine) Close() error {
-	e.mu.Lock()
-	if e.closed {
+	e.closeOnce.Do(func() {
+		e.mu.Lock()
+		e.closed = true
+		close(e.done)
 		e.mu.Unlock()
-		return nil
-	}
-	e.closed = true
-	close(e.done)
-	e.mu.Unlock()
 
-	e.active.Wait()
+		e.ops.Wait()
 
+		var errs []error
+		for _, s := range e.idle {
+			errs = append(errs, s.close())
+		}
+		e.idle = nil
+		errs = append(errs, e.rt.Close(context.Background()))
+		e.closeErr = errors.Join(errs...)
+	})
+	return e.closeErr
+}
+
+// begin registers an operation. It must be the first thing every public
+// operation does, and the returned function its very last.
+func (e *Engine) begin() (end func(), err error) {
 	e.mu.Lock()
-	idle := e.idle
-	e.idle = nil
-	e.mu.Unlock()
-
-	var errs []error
-	for _, s := range idle {
-		errs = append(errs, s.close())
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil, ErrClosed
 	}
-	errs = append(errs, e.rt.Close(context.Background()))
-	return errors.Join(errs...)
+	e.ops.Add(1)
+	return e.ops.Done, nil
 }
 
 // acquire waits for a free session. The caller must call release.
 func (e *Engine) acquire(ctx context.Context) (*session, error) {
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return nil, ErrClosed
-	}
-	e.active.Add(1)
-	e.mu.Unlock()
-
 	select {
 	case e.slots <- struct{}{}:
 	case <-ctx.Done():
-		e.active.Done()
 		return nil, ctx.Err()
 	case <-e.done:
-		e.active.Done()
 		return nil, ErrClosed
 	}
 
@@ -151,20 +172,18 @@ func (e *Engine) acquire(ctx context.Context) (*session, error) {
 		return s, nil
 	}
 
-	s, err := e.newSession(ctx)
+	s, err := newSession(ctx, e.rt, e.cfg.Now)
 	if err != nil {
 		<-e.slots
-		e.active.Done()
 		return nil, err
 	}
 	return s, nil
 }
 
-// release returns a session to the pool. A session whose operation failed
-// at the WebAssembly level (for example by cancellation, which closes the
-// module) is discarded and replaced on demand.
-func (e *Engine) release(s *session, healthy bool) {
-	if healthy {
+// release returns a session to the pool, or discards it if it cannot be
+// trusted or holds too much memory.
+func (e *Engine) release(s *session, reusable bool) {
+	if reusable && s.inst.MemorySize() <= keepMemory {
 		s.fs.reset()
 		e.mu.Lock()
 		e.idle = append(e.idle, s)
@@ -173,12 +192,12 @@ func (e *Engine) release(s *session, healthy bool) {
 		s.close()
 	}
 	<-e.slots
-	e.active.Done()
 }
 
-func (e *Engine) newSession(ctx context.Context) (*session, error) {
-	return newSession(ctx, e.rt, e.cfg.Now)
-}
+// keepMemory is the largest guest memory a session may keep when it goes
+// back to the pool. WebAssembly memory never shrinks, so a session that
+// processed a large file is replaced instead of holding on to it.
+const keepMemory = 256 << 20
 
 func statRegular(path string) (os.FileInfo, error) {
 	info, err := os.Stat(path)
@@ -189,4 +208,45 @@ func statRegular(path string) (os.FileInfo, error) {
 		return nil, fmt.Errorf("%s: not a regular file", path)
 	}
 	return info, nil
+}
+
+// pathLocks serializes operations on the same path.
+type pathLocks struct {
+	mu    sync.Mutex
+	locks map[string]*pathLock
+}
+
+type pathLock struct {
+	ch   chan struct{} // holds a token while locked
+	refs int
+}
+
+// lock waits until path is free or ctx is done.
+func (p *pathLocks) lock(ctx context.Context, path string) (unlock func(), err error) {
+	p.mu.Lock()
+	if p.locks == nil {
+		p.locks = map[string]*pathLock{}
+	}
+	l := p.locks[path]
+	if l == nil {
+		l = &pathLock{ch: make(chan struct{}, 1)}
+		p.locks[path] = l
+	}
+	l.refs++
+	p.mu.Unlock()
+
+	drop := func() {
+		p.mu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(p.locks, path)
+		}
+		p.mu.Unlock()
+	}
+	select {
+	case l.ch <- struct{}{}:
+		return func() { <-l.ch; drop() }, nil
+	case <-ctx.Done():
+		drop()
+		return nil, ctx.Err()
+	}
 }

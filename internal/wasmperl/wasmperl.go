@@ -71,6 +71,9 @@ type RuntimeConfig struct {
 	// that later processes skip compiling the module. Empty means in-memory
 	// only.
 	CacheDir string
+	// MaxMemory limits the memory of each instance in bytes. Zero means the
+	// WebAssembly maximum of 4 GiB.
+	MaxMemory int64
 }
 
 // Runtime holds the compiled module shared by all instances.
@@ -83,6 +86,14 @@ type Runtime struct {
 // NewRuntime compiles the embedded module.
 func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	rc := wazero.NewRuntimeConfig().WithCloseOnContextDone(true)
+	if cfg.MaxMemory > 0 {
+		const pageSize = 64 << 10
+		pages := cfg.MaxMemory / pageSize
+		if pages < 1 || pages > 65536 {
+			return nil, fmt.Errorf("MaxMemory %d is out of range", cfg.MaxMemory)
+		}
+		rc = rc.WithMemoryLimitPages(uint32(pages))
+	}
 	r := &Runtime{}
 	if cfg.CacheDir != "" {
 		cache, err := wazero.NewCompilationCacheWithDir(cfg.CacheDir)
@@ -236,6 +247,14 @@ func (r *Runtime) Instantiate(ctx context.Context, cfg InstanceConfig) (*Instanc
 // Close releases the instance.
 func (in *Instance) Close(ctx context.Context) error {
 	return in.mod.Close(ctx)
+}
+
+// MemorySize returns the current size of the guest memory in bytes.
+func (in *Instance) MemorySize() int64 {
+	if m := in.mod.Memory(); m != nil {
+		return int64(m.Size())
+	}
+	return 0
 }
 
 // PerlError is returned by Eval when the evaluated code dies.

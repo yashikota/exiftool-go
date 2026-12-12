@@ -1,0 +1,74 @@
+From: exiftool-go maintainers
+Subject: Enable POSIX and Storable, keep Charset and Lang data
+
+POSIX is needed for date formatting (ExifTool's -d option and the
+DateFormat API option silently do nothing without it) and Storable is
+required by Encode, which ExifTool's character set conversions use.
+Without the Image/ExifTool/Charset modules, text in legacy encodings
+(MacRoman and similar) is returned empty with a warning.
+
+diff --git a/pipeline/build-wasm.sh b/pipeline/build-wasm.sh
+index fcb7a6b..829d197 100644
+--- a/pipeline/build-wasm.sh
++++ b/pipeline/build-wasm.sh
+@@ -105,6 +105,8 @@ wasic \
+     lib/auto/Opcode/Opcode.a \
+     lib/auto/Time/HiRes/HiRes.a \
+     lib/auto/mro/mro.a \
++    lib/auto/POSIX/POSIX.a \
++    lib/auto/Storable/Storable.a \
+     $(cat ext.libs) \
+     -lz -lbz2 \
+     -lm -lwasi-emulated-signal -lwasi-emulated-getpid \
+diff --git a/pipeline/hints-wasi.sh b/pipeline/hints-wasi.sh
+index c9d4e7e..0758d7e 100644
+--- a/pipeline/hints-wasi.sh
++++ b/pipeline/hints-wasi.sh
+@@ -201,10 +201,10 @@ d_ftello64='undef'
+ d_readdir64_r='undef'
+ 
+ # Disabled extensions
+-noextensions='Socket POSIX Devel/Peek Sys/Syslog B threads threads/shared IPC/SysV SDBM_File Storable File/DosGlob'
++noextensions='Socket Devel/Peek Sys/Syslog B threads threads/shared IPC/SysV SDBM_File File/DosGlob'
+ 
+ # Static extensions to build
+-static_ext='mro Time/HiRes File/Glob Sys/Hostname PerlIO/via PerlIO/mmap PerlIO/encoding attributes Unicode/Normalize Unicode/Collate re Digest/MD5 Digest/SHA Math/BigInt/FastCalc Data/Dumper I18N/Langinfo Time/Piece IO Hash/Util/FieldHash Hash/Util Filter/Util/Call Encode/Unicode Encode Encode/JP Encode/KR Encode/EBCDIC Encode/CN Encode/Symbol Encode/Byte Encode/TW Compress/Raw/Zlib Compress/Raw/Bzip2 MIME/Base64 Cwd List/Util Fcntl Opcode'
++static_ext='mro Time/HiRes File/Glob Sys/Hostname PerlIO/via PerlIO/mmap PerlIO/encoding attributes Unicode/Normalize Unicode/Collate re Digest/MD5 Digest/SHA Math/BigInt/FastCalc Data/Dumper I18N/Langinfo Time/Piece IO Hash/Util/FieldHash Hash/Util Filter/Util/Call Encode/Unicode Encode Encode/JP Encode/KR Encode/EBCDIC Encode/CN Encode/Symbol Encode/Byte Encode/TW Compress/Raw/Zlib Compress/Raw/Bzip2 MIME/Base64 Cwd List/Util Fcntl Opcode POSIX Storable'
+ 
+ # Compiler/linker flags
+ ccflags='-DBIG_TIME -DNO_MATHOMS -Wno-int-conversion -Wno-implicit-function-declaration -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID -D_GNU_SOURCE -D_POSIX_C_SOURCE -Wno-null-pointer-arithmetic -D_WASI_EMULATED_SIGNAL -include __WASI_SDK_PATH__/share/wasi-sysroot/include/wasm32-wasi/fcntl.h -I__STUBS_DIR__'
+diff --git a/stubs/zeroperl.c b/stubs/zeroperl.c
+index 1bf269d..dcee455 100644
+--- a/stubs/zeroperl.c
++++ b/stubs/zeroperl.c
+@@ -2243,6 +2243,8 @@ EXTERN_C void boot_Fcntl(pTHX_ CV *cv);
+ EXTERN_C void boot_Opcode(pTHX_ CV *cv);
+ EXTERN_C void boot_Time__HiRes(pTHX_ CV* cv);
+ EXTERN_C void boot_mro(pTHX_ CV *cv);
++EXTERN_C void boot_POSIX(pTHX_ CV *cv);
++EXTERN_C void boot_Storable(pTHX_ CV *cv);
+ 
+ static void xs_init(pTHX) {
+   static const char file[] = __FILE__;
+@@ -2287,4 +2289,6 @@ static void xs_init(pTHX) {
+   newXS("Opcode::bootstrap", boot_Opcode, file);
+   newXS("Time::HiRes::bootstrap", boot_Time__HiRes, file);
+   newXS("mro::bootstrap", boot_mro, file);
++  newXS("POSIX::bootstrap", boot_POSIX, file);
++  newXS("Storable::bootstrap", boot_Storable, file);
+ }
+\ No newline at end of file
+diff --git a/tools/delete.txt b/tools/delete.txt
+index 7e1e4a3..4a2cc13 100644
+--- a/tools/delete.txt
++++ b/tools/delete.txt
+@@ -1264,6 +1264,4 @@ lib/{VERSION}/unicore/version
+ lib/{VERSION}/wasm32-wasi/File/RandomAccess.pod
+ lib/{VERSION}/wasm32-wasi/Image/ExifTool.pod
+ lib/{VERSION}/wasm32-wasi/Image/ExifTool/TagNames.pod
+-lib/{VERSION}/wasm32-wasi/Image/ExifTool/MIEUnits.pod
+-lib/{VERSION}/wasm32-wasi/Image/ExifTool/Lang
+-lib/{VERSION}/wasm32-wasi/Image/ExifTool/Charset
+\ No newline at end of file
++lib/{VERSION}/wasm32-wasi/Image/ExifTool/MIEUnits.pod
+\ No newline at end of file

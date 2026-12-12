@@ -108,14 +108,14 @@ func (s *session) eval(ctx context.Context, code string) error {
 	return err
 }
 
-// bridgeError is a failure reported by the bridge itself rather than by
-// ExifTool, such as a Perl exception. The session is still usable.
+// bridgeError means the bridge did not complete a request normally: Perl
+// died, or the response could not be decoded. ExifTool's own errors are
+// part of a normal response and never produce a bridgeError.
 type bridgeError struct{ msg string }
 
 func (e *bridgeError) Error() string { return "exiftool: internal error: " + e.msg }
 
-// call sends a request to the bridge and decodes its response into out.
-// Numbers are decoded as json.Number to keep their precision.
+// call sends a request to the bridge and decodes the result into out.
 func (s *session) call(ctx context.Context, req any, out any) error {
 	data, err := json.Marshal(req)
 	if err != nil {
@@ -127,18 +127,17 @@ func (s *session) call(ctx context.Context, req any, out any) error {
 	}
 
 	raw := s.stdout.Bytes()
-	var fatal struct {
-		Fatal *string `json:"fatal"`
-	}
-	if err := json.Unmarshal(raw, &fatal); err != nil {
+	resp := struct {
+		Fatal  *string `json:"fatal"`
+		Result any     `json:"result"`
+	}{Result: out}
+	if err := json.Unmarshal(raw, &resp); err != nil {
 		return &bridgeError{fmt.Sprintf("invalid response: %v (stdout %q, stderr %q)", err, truncate(raw), truncate(s.stderr.Bytes()))}
 	}
-	if fatal.Fatal != nil {
-		return &bridgeError{*fatal.Fatal}
+	if resp.Fatal != nil {
+		return &bridgeError{*resp.Fatal}
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	return dec.Decode(out)
+	return nil
 }
 
 func truncate(b []byte) string {
@@ -149,27 +148,19 @@ func truncate(b []byte) string {
 	return string(b)
 }
 
-// run executes fn with a pooled session. Sessions that fail below the
-// bridge level are discarded.
+// run executes fn with a pooled session. The session goes back to the pool
+// only if fn completed its exchange with the bridge normally, so that a
+// guest left in an unknown state (a Perl exception, an undecodable
+// response, a trap, an interrupted call) is never reused.
 func (e *Engine) run(ctx context.Context, fn func(*session) error) error {
 	s, err := e.acquire(ctx)
 	if err != nil {
 		return err
 	}
 	err = fn(s)
-	var be *bridgeError
-	var ee *Error
-	healthy := err == nil || errors.As(err, &be) || errors.As(err, &ee) || errors.Is(err, errHost)
-	if ctx.Err() != nil {
-		// The guest may have been interrupted mid-call.
-		healthy = false
-	}
-	e.release(s, healthy)
+	e.release(s, err == nil && ctx.Err() == nil)
 	return err
 }
-
-// errHost marks host-side I/O failures that leave the session intact.
-var errHost = errors.New("host I/O")
 
 type hostError struct {
 	op  string
@@ -177,5 +168,5 @@ type hostError struct {
 }
 
 func (e *hostError) Error() string       { return "exiftool: " + e.op + ": " + e.err.Error() }
-func (e *hostError) Unwrap() []error     { return []error{e.err, errHost} }
+func (e *hostError) Unwrap() error       { return e.err }
 func hostErr(op string, err error) error { return &hostError{op, err} }

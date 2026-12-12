@@ -2,7 +2,6 @@ package exiftool
 
 import (
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -47,11 +46,16 @@ type Tag struct {
 	Group1 string
 	// Value is one of:
 	//
-	//	string            text, and converted values unless ReadOptions.Raw is set
-	//	json.Number       numbers, which keep their full precision
-	//	[]any             lists, element by element
-	//	map[string]any    structures, when ReadOptions.Struct is set
+	//	string            a single value, exactly as ExifTool formats it
+	//	[]any             a list, item by item
+	//	map[string]any    a structure, when ReadOptions.Struct is set
 	//	Binary            binary data
+	//
+	// Numbers are strings too. Go never converts them, so they have the
+	// digits ExifTool produced: with ReadOptions.Raw, for example, an
+	// ExposureTime of "0.00625" or a rational stored as text keeps its exact
+	// text, but a value ExifTool itself computed as a floating-point number
+	// has the usual 15 significant digits.
 	Value any
 }
 
@@ -85,8 +89,6 @@ func formatValue(v any) string {
 		return ""
 	case string:
 		return v
-	case json.Number:
-		return v.String()
 	case []any:
 		parts := make([]string, len(v))
 		for i, e := range v {
@@ -143,7 +145,7 @@ func (d *Document) All(query string) []Tag {
 	return out
 }
 
-// decodeValue converts the bridge's JSON representation into Tag.Value types.
+// decodeValue converts the bridge's wire format into Tag.Value types.
 func decodeValue(v any) any {
 	switch v := v.(type) {
 	case []any:
@@ -152,23 +154,27 @@ func decodeValue(v any) any {
 		}
 		return v
 	case map[string]any:
-		if b, ok := v["$binary"].(map[string]any); ok && len(v) == 1 {
+		switch v["t"] {
+		case "binary":
 			var out Binary
-			if n, ok := b["size"].(json.Number); ok {
-				out.Size, _ = n.Int64()
+			if n, ok := v["size"].(float64); ok {
+				out.Size = int64(n)
 			}
-			if h, ok := b["hex"].(string); ok {
+			if h, ok := v["hex"].(string); ok {
 				out.Data, _ = hex.DecodeString(h)
 				if out.Data == nil {
 					out.Data = []byte{}
 				}
 			}
 			return out
+		case "struct":
+			fields, _ := v["v"].(map[string]any)
+			for k := range fields {
+				fields[k] = decodeValue(fields[k])
+			}
+			return fields
 		}
-		for k := range v {
-			v[k] = decodeValue(v[k])
-		}
-		return v
+		return nil
 	default:
 		return v
 	}

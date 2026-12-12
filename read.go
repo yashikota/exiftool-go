@@ -2,7 +2,6 @@ package exiftool
 
 import (
 	"context"
-	"encoding/json"
 	"path/filepath"
 	"strconv"
 	"unicode/utf8"
@@ -51,6 +50,12 @@ type readResponse struct {
 // If ExifTool reports an error (for example an unknown or corrupt file),
 // ReadFile returns both the partial Document and an *Error.
 func (e *Engine) ReadFile(ctx context.Context, path string, opts ReadOptions) (*Document, error) {
+	end, err := e.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer end()
+
 	apiOpts, err := checkAPIOptions(opts.APIOptions)
 	if err != nil {
 		return nil, err
@@ -110,7 +115,7 @@ func (e *Engine) ReadFile(ctx context.Context, path string, opts ReadOptions) (*
 					tag.Value = info.Mode().String()
 				} else {
 					// st_mode of a regular file (S_IFREG | permissions)
-					tag.Value = json.Number(strconv.FormatUint(0o100000|uint64(info.Mode().Perm()), 10))
+					tag.Value = strconv.FormatUint(0o100000|uint64(info.Mode().Perm()), 10)
 				}
 			}
 		}

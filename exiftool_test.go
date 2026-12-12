@@ -236,7 +236,7 @@ func TestBinaryValues(t *testing.T) {
 
 func TestRawValues(t *testing.T) {
 	doc := read(t, filepath.Join("testdata", "test.jpg"), ReadOptions{Tags: []string{"Orientation", "ExposureTime"}, Raw: true})
-	if v, ok := get(t, doc, "Orientation").Value.(json.Number); !ok || v.String() != "1" {
+	if v, ok := get(t, doc, "Orientation").Value.(string); !ok || v != "1" {
 		t.Errorf("Orientation = %#v", get(t, doc, "Orientation").Value)
 	}
 	if v := get(t, doc, "ExposureTime").String(); v != "0.00625" {
@@ -575,22 +575,302 @@ func TestClose(t *testing.T) {
 	}
 }
 
-func TestCloseWaitsForRunningOperations(t *testing.T) {
-	e, err := New(context.Background(), Config{CacheDir: cacheDir})
+func newEngine(t *testing.T, cfg Config) *Engine {
+	t.Helper()
+	if cfg.CacheDir == "" {
+		cfg.CacheDir = cacheDir
+	}
+	e, err := New(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error)
+	t.Cleanup(func() { e.Close() })
+	return e
+}
+
+// blockCommit makes writes on e stop right before they commit, until the
+// returned release function is called.
+func blockCommit(e *Engine) (reached <-chan struct{}, release func()) {
+	r := make(chan struct{})
+	gate := make(chan struct{})
+	e.testHookBeforeCommit = func() {
+		close(r)
+		<-gate
+	}
+	return r, sync.OnceFunc(func() { close(gate) })
+}
+
+func TestCloseWaitsForCommit(t *testing.T) {
+	e := newEngine(t, Config{})
+	reached, release := blockCommit(e)
+	defer release()
+	src := filepath.Join("testdata", "test.jpg")
+	dst := filepath.Join(t.TempDir(), "out.jpg")
+
+	writeDone := make(chan error, 1)
 	go func() {
-		_, err := e.ReadFile(context.Background(), filepath.Join("testdata", "test.jpg"), ReadOptions{})
-		done <- err
+		_, err := e.WriteFile(context.Background(), src, dst, []Edit{Set("Artist", "x")}, WriteOptions{})
+		writeDone <- err
 	}()
-	time.Sleep(20 * time.Millisecond)
-	if err := e.Close(); err != nil {
+	<-reached
+
+	// Several concurrent Close calls: none may return before the write
+	// has been committed.
+	closed := make(chan error, 3)
+	for range 3 {
+		go func() { closed <- e.Close() }()
+	}
+	// New operations are refused as soon as Close has started.
+	for {
+		_, err := e.ReadFile(context.Background(), src, ReadOptions{})
+		if errors.Is(err, ErrClosed) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned before the write finished: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := os.Stat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("destination exists before commit: %v", err)
+	}
+
+	release()
+	if err := <-writeDone; err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	for range 3 {
+		if err := <-closed; err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}
+	if _, err := os.Stat(dst); err != nil {
+		t.Errorf("destination after Close: %v", err)
+	}
+}
+
+func TestCancelBeforeCommitChangesNothing(t *testing.T) {
+	e := newEngine(t, Config{})
+	ctx, cancel := context.WithCancel(context.Background())
+	e.testHookBeforeCommit = cancel
+	jpg := copyTestdata(t, "test.jpg", "c.jpg")
+	before, _ := os.ReadFile(jpg)
+
+	_, err := e.UpdateFile(ctx, jpg, []Edit{Set("Artist", "x")}, WriteOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if after, _ := os.ReadFile(jpg); !bytes.Equal(before, after) {
+		t.Error("file changed after cancellation")
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(jpg)); len(entries) != 1 {
+		t.Errorf("leftovers: %v", entries)
+	}
+}
+
+func TestClosedEngineAlwaysReturnsErrClosed(t *testing.T) {
+	e := newEngine(t, Config{})
+	e.Close()
+	ctx := context.Background()
+	missing := filepath.Join(t.TempDir(), "missing.jpg")
+	if _, err := e.ReadFile(ctx, missing, ReadOptions{APIOptions: map[string]any{"Filter": "x"}}); !errors.Is(err, ErrClosed) {
+		t.Errorf("ReadFile: %v", err)
+	}
+	if _, err := e.WriteFile(ctx, missing, missing, nil, WriteOptions{}); !errors.Is(err, ErrClosed) {
+		t.Errorf("WriteFile: %v", err)
+	}
+	if _, err := e.UpdateFile(ctx, missing, []Edit{Set("FileName", "x")}, WriteOptions{}); !errors.Is(err, ErrClosed) {
+		t.Errorf("UpdateFile: %v", err)
+	}
+}
+
+// Concurrent updates of one file through one Engine must not lose changes.
+func TestConcurrentUpdatesOfOneFile(t *testing.T) {
+	e := newEngine(t, Config{MaxSessions: 4})
+	jpg := copyTestdata(t, "test.jpg", "same.jpg")
+	const n = 8
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			if _, err := e.UpdateFile(context.Background(), jpg, []Edit{Add("XMP:Subject", fmt.Sprint("k", i))}, WriteOptions{}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	got := get(t, read(t, jpg, ReadOptions{}), "Subject").Strings()
+	slices.Sort(got)
+	if len(got) != n {
+		t.Errorf("Subject = %q, want %d items", got, n)
+	}
+}
+
+func TestEditSemantics(t *testing.T) {
+	const tag = "XMP:Subject"
+	for _, tc := range []struct {
+		name  string
+		edits []Edit
+		want  []string // nil: deleted
+	}{
+		{"set set", []Edit{Set(tag, "a"), Set(tag, "b")}, []string{"b"}},
+		{"add set", []Edit{Add(tag, "a"), Set(tag, "b")}, []string{"b"}},
+		{"set delete", []Edit{Set(tag, "a"), Delete(tag)}, nil},
+		{"delete set", []Edit{Delete(tag), Set(tag, "a")}, []string{"a"}},
+		{"add add", []Edit{Add(tag, "a"), Add(tag, "b")}, []string{"x", "y", "a", "b"}},
+		{"add remove", []Edit{Add(tag, "a"), Remove(tag, "a")}, []string{"x", "y"}},
+		{"remove existing then add it back", []Edit{Remove(tag, "x"), Add(tag, "x")}, []string{"x", "y"}},
+		{"remove missing then add it", []Edit{Remove(tag, "a"), Add(tag, "a")}, []string{"x", "y", "a"}},
+		{"remove remove", []Edit{Remove(tag, "x"), Remove(tag, "y")}, nil},
+		{"set list", []Edit{Set(tag, []string{"a", "b"})}, []string{"a", "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jpg := copyTestdata(t, "test.jpg", "e.jpg")
+			update(t, jpg, Set(tag, []string{"x", "y"}))
+			update(t, jpg, tc.edits...)
+			tagv, ok := read(t, jpg, ReadOptions{Tags: []string{tag}}).Get(tag)
+			switch {
+			case tc.want == nil && ok:
+				t.Errorf("Subject = %q, want deleted", tagv.Strings())
+			case tc.want != nil && (!ok || !slices.Equal(tagv.Strings(), tc.want)):
+				t.Errorf("Subject = %q (present %v), want %q", tagv.Strings(), ok, tc.want)
+			}
+		})
+	}
+
+	// Combinations that cannot be applied in one ExifTool write are refused.
+	jpg := copyTestdata(t, "test.jpg", "r.jpg")
+	for _, edits := range [][]Edit{
+		{Set(tag, "a"), Add(tag, "b")},
+		{Delete(tag), Add(tag, "a")},
+		{Set(tag, "a"), Remove(tag, "a")},
+	} {
+		if _, err := testEngine.UpdateFile(context.Background(), jpg, edits, WriteOptions{}); err == nil || errors.Is(err, ErrExifTool) {
+			t.Errorf("%v: err = %v, want a usage error", edits, err)
+		}
+	}
+	// Scalar tags behave the same way.
+	update(t, jpg, Set("EXIF:Artist", "a"), Set("EXIF:Artist", "b"))
+	if got := get(t, read(t, jpg, ReadOptions{}), "Artist").String(); got != "b" {
+		t.Errorf("Artist = %q", got)
+	}
+}
+
+func TestFileTagsCannotBeEdited(t *testing.T) {
+	jpg := copyTestdata(t, "test.jpg", "f.jpg")
+	for _, tag := range []string{"FileName", "File:Directory", "System:FileModifyDate", "filepermissions"} {
+		if _, err := testEngine.UpdateFile(context.Background(), jpg, []Edit{Set(tag, "x")}, WriteOptions{}); err == nil {
+			t.Errorf("%s: accepted", tag)
+		}
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(jpg)); len(entries) != 1 {
+		t.Errorf("directory changed: %v", entries)
+	}
+}
+
+func TestWriteFileWithoutChangesStillCopies(t *testing.T) {
+	src := filepath.Join("testdata", "test.jpg")
+	dst := filepath.Join(t.TempDir(), "copy.jpg")
+	res, err := testEngine.WriteFile(context.Background(), src, dst, []Edit{Set("PDF:Title", "x")}, WriteOptions{})
+	if err != nil || res.Changed {
+		t.Fatalf("WriteFile = %+v, %v", res, err)
+	}
+	a, _ := os.ReadFile(src)
+	b, err := os.ReadFile(dst)
+	if err != nil || !bytes.Equal(a, b) {
+		t.Errorf("destination is not a copy of the source (%v)", err)
+	}
+}
+
+func TestBinaryRoundTripFromRead(t *testing.T) {
+	src := filepath.Join("testdata", "test.jpg")
+	dst := filepath.Join(t.TempDir(), "out.jpg")
+	thumb := get(t, read(t, src, ReadOptions{Tags: []string{"ThumbnailImage"}, Binary: true}), "ThumbnailImage")
+	// A value read with its data can be written back as is.
+	if _, err := testEngine.WriteFile(context.Background(), src, dst, []Edit{Set("ThumbnailImage", thumb.Value)}, WriteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != nil && !errors.Is(err, ErrClosed) {
-		t.Errorf("running read: %v", err)
+	got := get(t, read(t, dst, ReadOptions{Tags: []string{"ThumbnailImage"}, Binary: true}), "ThumbnailImage").Value.(Binary)
+	if !bytes.Equal(got.Data, thumb.Value.(Binary).Data) {
+		t.Error("thumbnail differs")
+	}
+	// Without its data, a Binary value cannot be written.
+	noData := get(t, read(t, src, ReadOptions{Tags: []string{"ThumbnailImage"}}), "ThumbnailImage")
+	if _, err := testEngine.WriteFile(context.Background(), src, dst, []Edit{Set("ThumbnailImage", noData.Value)}, WriteOptions{Overwrite: true}); err == nil {
+		t.Error("Binary without data accepted")
+	}
+}
+
+// A session is reused only if its last request completed normally.
+func TestSessionReplacedAfterFailure(t *testing.T) {
+	e := newEngine(t, Config{MaxSessions: 1})
+	var first *session
+	err := e.run(context.Background(), func(s *session) error {
+		first = s
+		return s.eval(context.Background(), `die "boom\n"`)
+	})
+	if err == nil {
+		t.Fatal("die did not fail")
+	}
+	e.run(context.Background(), func(s *session) error {
+		if s == first {
+			t.Error("failed session was reused")
+		}
+		return nil
+	})
+	read2, err := e.ReadFile(context.Background(), filepath.Join("testdata", "test.jpg"), ReadOptions{Tags: []string{"FileType"}})
+	if err != nil || get(t, read2, "FileType").String() != "JPEG" {
+		t.Errorf("read after failure: %v", err)
+	}
+}
+
+func TestMemoryLimit(t *testing.T) {
+	e := newEngine(t, Config{MaxMemory: 64 << 20})
+	err := e.run(context.Background(), func(s *session) error {
+		return s.eval(context.Background(), `my $x = "a" x (256 * 1024 * 1024); print length $x;`)
+	})
+	if err == nil {
+		t.Fatal("allocation beyond MaxMemory succeeded")
+	}
+	doc, err := e.ReadFile(context.Background(), filepath.Join("testdata", "test.jpg"), ReadOptions{Tags: []string{"FileType"}})
+	if err != nil || get(t, doc, "FileType").String() != "JPEG" {
+		t.Errorf("read after running out of memory: %v", err)
+	}
+}
+
+func BenchmarkReadFile(b *testing.B) {
+	jpg := filepath.Join("testdata", "test.jpg")
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := testEngine.ReadFile(ctx, jpg, ReadOptions{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkWriteFile(b *testing.B) {
+	src := filepath.Join("testdata", "test.jpg")
+	dst := filepath.Join(b.TempDir(), "out.jpg")
+	ctx := context.Background()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := testEngine.WriteFile(ctx, src, dst, []Edit{Set("Artist", "x")}, WriteOptions{Overwrite: true}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkNewEngine(b *testing.B) {
+	b.ReportAllocs()
+	for range b.N {
+		e, err := New(context.Background(), Config{CacheDir: cacheDir})
+		if err != nil {
+			b.Fatal(err)
+		}
+		e.Close()
 	}
 }
 
@@ -604,9 +884,12 @@ func TestEncodeValue(t *testing.T) {
 		{42, `42`},
 		{true, `true`},
 		{[]string{"a", "b"}, `["a","b"]`},
-		{[]byte{1, 255}, `{"$binary":"01ff"}`},
+		{[]byte{1, 255}, `{"hex":"01ff","t":"binary"}`},
+		{Binary{Size: 2, Data: []byte{1, 255}}, `{"hex":"01ff","t":"binary"}`},
 		{ts, `"2024:05:06 07:08:09+09:00"`},
-		{map[string]any{"k": []int{1}}, `{"k":[1]}`},
+		{map[string]any{"k": []int{1}}, `{"t":"struct","v":{"k":[1]}}`},
+		// Field names that look like the wire format's markers stay fields.
+		{map[string]any{"t": "binary", "hex": "00"}, `{"t":"struct","v":{"hex":"00","t":"binary"}}`},
 	} {
 		v, err := encodeValue(tc.in)
 		if err != nil {
@@ -618,5 +901,24 @@ func TestEncodeValue(t *testing.T) {
 	}
 	if _, err := encodeValue(struct{}{}); err == nil {
 		t.Error("struct accepted")
+	}
+	if _, err := encodeValue(Binary{Size: 10}); err == nil {
+		t.Error("Binary without data accepted")
+	}
+}
+
+func TestDecodeValue(t *testing.T) {
+	var wire any
+	json.Unmarshal([]byte(`[{"t":"struct","v":{"t":"binary","hex":"00","n":{"t":"binary","size":2,"hex":"0102"}}},{"t":"binary","size":5}]`), &wire)
+	got := decodeValue(wire).([]any)
+	st := got[0].(map[string]any)
+	if st["t"] != "binary" || st["hex"] != "00" {
+		t.Errorf("struct fields = %#v", st)
+	}
+	if b, ok := st["n"].(Binary); !ok || b.Size != 2 || !bytes.Equal(b.Data, []byte{1, 2}) {
+		t.Errorf("nested binary = %#v", st["n"])
+	}
+	if b, ok := got[1].(Binary); !ok || b.Size != 5 || b.Data != nil {
+		t.Errorf("binary without data = %#v", got[1])
 	}
 }

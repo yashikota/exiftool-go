@@ -58,7 +58,7 @@ fmt.Println(res.Changed, res.Warnings)
 `ReadFile` は `Document` を返します。
 
 - `Tags` はファイル内の出現順です。各 `Tag` は `Name`、グループ（`EXIF` などの `Group0`、`ExifIFD` などの `Group1`）、`Value` を持ちます。異なるグループの同名タグはすべて残り、`Key` で区別できます。
-- `Value` はデータの構造を保ちます。`string`、`json.Number`（精度を落とさない数値）、リストは `[]any`、構造体は `map[string]any`（`ReadOptions.Struct`）、バイナリは `Binary` です。表示用には `Tag.String()` と `Tag.Strings()` を使います。
+- `Value` はデータの構造を保ちます。`string`、リストは `[]any`、構造体は `map[string]any`（`ReadOptions.Struct`）、バイナリは `Binary` です。数値も文字列として、ExifTool が整形した通りの桁で返ります。表示用には `Tag.String()` と `Tag.Strings()` を使います。
 - `File` はホスト上のファイル名・サイズ・モード・更新日時です。
 - `Warnings` と `Errors` は ExifTool の診断です。タグの選択とは独立に収集され、エラーがあれば部分的な `Document` と一緒に `*exiftool.Error` も返ります。
 
@@ -70,7 +70,7 @@ fmt.Println(res.Changed, res.Warnings)
 
 - `WriteFile(src, dst)` は `src` を変更しません。`Overwrite` を指定しない限り `dst` が既に存在するとエラーです。
 - `UpdateFile(path)` はファイルをその場で更新します。変更がなければファイルには触れません。
-- ExifTool は出力先と同じディレクトリのステージングファイルに直接書き込み、同期後にリネームで置き換えます。新しいファイルが完全な形で置かれるか、元のファイルがそのまま残るかのどちらかです。データ全体をメモリに載せることもありません。
+- ExifTool は出力先と同じディレクトリのステージングファイルに直接書き込み、同期後にリネームで置き換えます。新しいファイルが完全な形で置かれるか、元のファイルがそのまま残るかのどちらかです。データ全体をメモリに載せることもありません。置き換えられたファイルは新しいファイルで、内容・権限ビット・（`PreserveModTime` 指定時の）更新日時以外は引き継がれず、ハードリンク先には古い内容が残ります。ファイル自体の属性を表すタグ（`FileName`・`FileModifyDate` など）は編集できません。
 - ExifTool が変更すべきものを見つけなかった場合（JPEG に PDF タグを指定した場合など）、`WriteResult.Changed` は false です。警告は `WriteResult.Warnings` に入ります。
 - `PreserveModTime` で元ファイルの更新日時を保持します（`-P` 相当）。
 
@@ -81,7 +81,7 @@ v2 は API を一新しています。v1 のパッケージ `github.com/yashikot
 ### Engine
 
 - `New` はモジュールを一度だけコンパイルし（数秒）、セッションを起動します。`Config.CacheDir` を指定するとコンパイル結果をディスクに保存し、以降のプロセスは約 1 秒で起動します。
-- `Engine` は並行利用できます。`Config.MaxSessions` で並列に動かす ExifTool インタプリタ数を指定します（既定 1、1 つあたり数十 MiB）。
+- `Engine` は並行利用できます。`Config.MaxSessions` で並列に動かす ExifTool インタプリタ数を指定します（既定 1、1 つあたり数十 MiB）。同じ出力先パスへの操作は 1 つの Engine 内で直列化されます。`Config.MaxMemory` でインタプリタごとのメモリ上限を指定できます。
 - すべての操作は `context.Context` を受け取ります。キャンセルすると ExifTool の実行が中断され、そのセッションは破棄・再生成されます。
 - `Close` は新しい操作を拒否し、実行中の操作を待ってからすべてを解放します。以降の呼び出しは `ErrClosed` を返します。
 - ExifTool はホストの時計を使います（テスト用に `Config.Now` で差し替え可能）。サンドボックスにはタイムゾーンデータベースがないため、ローカル時刻は UTC です。

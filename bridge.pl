@@ -1,14 +1,18 @@
 # Bridge between the Go API and Image::ExifTool. Loaded once per session.
 #
 # Each request is a JSON object passed as UTF-8 bytes to ExifToolGo::run,
-# which prints exactly one JSON response on STDOUT.
+# which prints exactly one JSON response on STDOUT: {"result": ...} when the
+# request was carried out (ExifTool errors included), {"fatal": "..."} when
+# it was not.
 #
-# Value encoding (both directions):
-#   string / number  -> JSON string / number
-#   list             -> JSON array
-#   structure        -> JSON object
-#   binary           -> {"$binary": {"size": N, "hex": "..."}}   (response)
-#                       {"$binary": "<hex>"}                     (request)
+# Tag values (both directions). Every JSON object is a tagged node, so a
+# structure field can never be mistaken for an encoding marker:
+#   scalar     -> JSON string, exactly as ExifTool formats it (requests
+#                 may also use numbers and booleans)
+#   list       -> JSON array
+#   structure  -> {"t": "struct", "v": {field: value, ...}}
+#   binary     -> {"t": "binary", "size": N, "hex": "..."}  ("hex" omitted
+#                 in responses unless the data was requested)
 package ExifToolGo;
 
 use strict;
@@ -43,6 +47,8 @@ sub run {
         my $err = $@ || 'unknown error';
         $err =~ s/\s+\z//;
         $res = { fatal => $err };
+    } else {
+        $res = { result => $res };
     }
     if (($ENV{TZ} // '') ne ($tz // '')) {
         if (defined $tz) { $ENV{TZ} = $tz } else { delete $ENV{TZ} }
@@ -57,10 +63,6 @@ sub to_bytes {
     my $r = ref $v;
     return [ map { to_bytes($_) } @$v ] if $r eq 'ARRAY';
     if ($r eq 'HASH') {
-        if (keys %$v == 1 and exists $v->{'$binary'}) {
-            my $data = pack('H*', $v->{'$binary'});
-            return \$data;
-        }
         my %h;
         for my $k (keys %$v) {
             my $kb = $k;
@@ -74,10 +76,24 @@ sub to_bytes {
     return $v;
 }
 
-sub out_value {
+# Converts a value in wire format (after to_bytes) to ExifTool's form.
+sub in_value {
     my ($v) = @_;
     my $r = ref $v;
     return $v unless $r;
+    return [ map { in_value($_) } @$v ] if $r eq 'ARRAY';
+    my $t = $v->{t} // '';
+    if ($t eq 'binary') {
+        my $data = pack('H*', $v->{hex} // '');
+        return \$data;
+    }
+    die "invalid value node\n" unless $t eq 'struct' and ref $v->{v} eq 'HASH';
+    return { map { $_ => in_value($v->{v}{$_}) } keys %{ $v->{v} } };
+}
+sub out_value {
+    my ($v) = @_;
+    my $r = ref $v;
+    return defined $v ? "$v" : '' unless $r;
     return [ map { out_value($_) } @$v ] if $r eq 'ARRAY';
     if ($r eq 'HASH') {
         my %h;
@@ -85,7 +101,7 @@ sub out_value {
             next if $k eq '_ordered_keys_';
             $h{$k} = out_value($v->{$k});
         }
-        return \%h;
+        return { t => 'struct', v => \%h };
     }
     if ($r eq 'SCALAR') {
         my $data = $$v;
@@ -93,11 +109,11 @@ sub out_value {
         # Without the Binary option ExifTool returns a placeholder instead of
         # the data itself.
         if ($data =~ /^\(?Binary data (\d+) bytes/) {
-            return { '$binary' => { size => $1 + 0 } };
+            return { t => 'binary', size => $1 + 0 };
         }
         # Requested tags come with their data even without the Binary option.
-        return { '$binary' => { size => length($data) } } unless $with_data;
-        return { '$binary' => { size => length($data), hex => unpack('H*', $data) } };
+        return { t => 'binary', size => length($data) } unless $with_data;
+        return { t => 'binary', size => length($data), hex => unpack('H*', $data) };
     }
     return "$v";
 }
@@ -132,8 +148,8 @@ sub common_options {
     # against options such as Filter, whose values are evaluated as code.
     for my $name (keys %$opts) {
         die "unsupported API option '$name'\n" unless $allowed_options{$name};
+        $et->Options($name => in_value($opts->{$name}));
     }
-    $et->Options(%$opts) if %$opts;
 }
 
 sub do_read {
@@ -186,10 +202,14 @@ sub do_write {
     for my $edit (@{ $req->{edits} || [] }) {
         my $op = $edit->{op};
         my %o;
-        $o{Type}     = 'ValueConv' if $req->{raw};
-        $o{AddValue} = 1 if $op eq 'add';
-        $o{DelValue} = 1 if $op eq 'remove';
-        my $value = $op eq 'delete' ? undef : $edit->{value};
+        $o{Type} = 'ValueConv' if $req->{raw};
+        # By default ExifTool accumulates the values of repeated calls for
+        # a list tag. Set and Delete discard what earlier edits queued.
+        if    ($op eq 'set' or $op eq 'delete') { $o{Replace}  = 1 }
+        elsif ($op eq 'add')                    { $o{AddValue} = 1 }
+        elsif ($op eq 'remove')                 { $o{DelValue} = 1 }
+        else  { die "unknown edit operation '$op'\n" }
+        my $value = $op eq 'delete' ? undef : in_value($edit->{value});
         my ($n, $err) = $et->SetNewValue($edit->{tag}, $value, %o);
         if ($n) {
             push @warnings, $err if $err;
@@ -197,12 +217,13 @@ sub do_write {
             push @errors, $err || "Can't write $edit->{tag}";
         }
     }
-    return { result => 0, errors => \@errors, warnings => \@warnings } if @errors;
+    return { status => 0, errors => \@errors, warnings => \@warnings } if @errors;
 
-    my $result = $et->WriteInfo($req->{src}, $req->{dst});
+    # 1 = written, 2 = written without changes, 0 = error
+    my $status = $et->WriteInfo($req->{src}, $req->{dst});
     my ($errs, $warns) = diagnostics($et);
     push @warnings, @$warns;
-    return { result => $result + 0, errors => $errs, warnings => \@warnings };
+    return { status => $status + 0, errors => $errs, warnings => \@warnings };
 }
 
 1;

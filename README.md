@@ -58,7 +58,7 @@ fmt.Println(res.Changed, res.Warnings)
 `ReadFile` returns a `Document`:
 
 - `Tags` in file order. Each `Tag` has its `Name`, its groups (`Group0` such as `EXIF`, `Group1` such as `ExifIFD`) and a `Value`. Duplicate tags from different groups are all kept; `Key` tells them apart.
-- `Value` keeps the structure of the data: `string`, `json.Number` (full precision), `[]any` for lists, `map[string]any` for structures (`ReadOptions.Struct`) and `Binary` for binary data. `Tag.String()` and `Tag.Strings()` format it.
+- `Value` keeps the structure of the data: `string`, `[]any` for lists, `map[string]any` for structures (`ReadOptions.Struct`) and `Binary` for binary data. Numbers are strings too, exactly as ExifTool formats them; Go never parses them, so no digits are lost in conversion (a value ExifTool itself computed as a floating-point number still has the usual 15 significant digits). `Tag.String()` and `Tag.Strings()` format it.
 - `File` holds the host file's name, size, mode and modification time.
 - `Warnings` and `Errors` reported by ExifTool. They are collected independently of the selected tags, and any error is also returned as an `*exiftool.Error` together with the partial document.
 
@@ -70,7 +70,7 @@ Edits are applied in order: `Set`, `Delete`, `Add` and `Remove` (the last two fo
 
 - `WriteFile(src, dst)` never modifies `src`. `dst` must not exist unless `Overwrite` is set.
 - `UpdateFile(path)` modifies the file in place, and leaves it untouched if nothing changes.
-- ExifTool writes into a staging file next to the destination, which is synced and then renamed over it: either the complete new file is in place or the old one is left as it was. Nothing is buffered in memory.
+- ExifTool writes into a staging file next to the destination, which is synced and then renamed over it: either the complete new file is in place or the old one is left as it was. Nothing is buffered in memory. The replaced file is a new file: content, permission bits and (with `PreserveModTime`) the modification time carry over, but its inode, owner, ACLs and extended attributes do not, and other hard links keep the old content. Tags describing the file on disk (`FileName`, `FileModifyDate`, ...) cannot be edited.
 - `WriteResult.Changed` is false when ExifTool found nothing to change (for example a PDF tag on a JPEG). Warnings are returned in `WriteResult.Warnings`.
 - `PreserveModTime` keeps the source's modification time, like `-P`.
 
@@ -81,7 +81,7 @@ v2 is a new API. The v1 package `github.com/yashikota/exiftool-go/pkg/exiftool` 
 ### Engine
 
 - `New` compiles the module once (a few seconds) and starts a session. Set `Config.CacheDir` to keep the compiled module on disk; later processes then start in about a second.
-- An `Engine` is safe for concurrent use. `Config.MaxSessions` sets how many ExifTool interpreters may run in parallel (default 1); each uses tens of MiB.
+- An `Engine` is safe for concurrent use. `Config.MaxSessions` sets how many ExifTool interpreters may run in parallel (default 1); each uses tens of MiB. Operations on the same destination path through one Engine are serialized. `Config.MaxMemory` caps each interpreter's memory.
 - Every operation takes a `context.Context`. Cancellation interrupts ExifTool; the interrupted session is discarded and replaced.
 - `Close` rejects new operations, waits for running ones and releases everything. Later calls return `ErrClosed`.
 - ExifTool sees the host clock (`Config.Now` replaces it, for tests). The sandbox has no time zone database, so local time is UTC.
@@ -107,7 +107,7 @@ exiftool-go -stay_open True -@ -
 ```
 
 - The host filesystem is visible as usual and the working directory is the current one, so relative paths, `-@ ARGFILE` and `-stay_open` work as with a native exiftool. On Windows, drive `C:\` appears to ExifTool as `/C`, so paths in ExifTool's output look like `/C/Users/...`.
-- On Windows, paths in arguments are translated when they are clearly paths: drive-absolute paths, operands of `-o`, `-tagsFromFile` and `-@`, `-TAG<=FILE`, and existing relative paths with backslashes. Argument files on stdin get the same treatment; argument files on disk should use forward slashes.
+- On Windows, paths in arguments are translated when they are clearly paths: drive-absolute paths, operands of `-o`, `-tagsFromFile` and `-@`, `-TAG<=FILE`, and existing relative paths with backslashes. Argument files on stdin get the same treatment; argument files on disk should use forward slashes. This translation is best effort: ExifTool's many options make some paths impossible to recognize (UNC and drive-relative paths, values that look like paths), so prefer forward slashes when a path appears inside another argument.
 - The compiled module is cached in the user cache directory, so startup takes about a second after the first run. Set `EXIFTOOL_GO_CACHE_DIR` to move the cache, or to `off` to disable it.
 - `HOME` (the user's home directory) and `EXIFTOOL_HOME` are passed to ExifTool, which looks for its `.ExifTool_config` there.
 

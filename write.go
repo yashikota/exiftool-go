@@ -2,7 +2,6 @@ package exiftool
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,24 +11,45 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/yashikota/exiftool-go/v2/internal/filetxn"
 )
 
 // EditOp is the kind of change an Edit makes.
 type EditOp string
 
 const (
-	OpSet    EditOp = "set"    // replace all values of the tag
+	OpSet    EditOp = "set"    // replace the value of the tag
 	OpDelete EditOp = "delete" // delete the tag
 	OpAdd    EditOp = "add"    // add items to a list tag
 	OpRemove EditOp = "remove" // remove items from a list tag
 )
 
-// Edit is one change to a tag. Edits are applied in order; a later Set of
-// the same tag replaces an earlier one.
+// Edit is one change to a tag in a file.
+//
+// The edits of a call are applied in a single write, with the result of
+// applying them in order:
+//
+//	Set(a), Set(b)       -> b
+//	Add(a), Set(b)       -> b
+//	Set(a), Delete       -> (deleted)
+//	Add(a), Remove(a)    -> a is absent
+//	Remove(a), Add(a)    -> a is present
+//
+// Add or Remove after a Set or Delete of the same tag is rejected: use a
+// single Set with the final value instead. Edits are matched by their Tag
+// string, case-insensitively; "Subject" and "XMP:Subject" count as
+// different tags.
 //
 // Tag uses ExifTool's syntax, optionally group-qualified ("XMP-dc:Subject").
-// Value may be a string, a number, a bool, a time.Time, []byte for binary
-// data, a slice for list tags or a map[string]any for XMP structures.
+// Tags that describe the file on disk rather than its content (FileName,
+// Directory, FileModifyDate, FilePermissions, ...) cannot be edited: the
+// destination is chosen by the call and WriteOptions.PreserveModTime keeps
+// the modification time.
+//
+// Value may be a string, a number, a bool, a time.Time, []byte or Binary
+// for binary data, a slice for list tags or a map[string]any for XMP
+// structures.
 type Edit struct {
 	Op    EditOp
 	Tag   string
@@ -55,8 +75,8 @@ type WriteOptions struct {
 	Overwrite bool
 	// Raw interprets values as machine-readable, like ExifTool's -n option.
 	Raw bool
-	// PreserveModTime keeps the source file's modification time on the
-	// result, like ExifTool's -P option.
+	// PreserveModTime gives the result the source file's modification
+	// time, like ExifTool's -P option.
 	PreserveModTime bool
 	// APIOptions sets additional ExifTool API options by name, with the same
 	// restrictions as ReadOptions.APIOptions.
@@ -67,52 +87,65 @@ type WriteOptions struct {
 type WriteResult struct {
 	// Changed is false if ExifTool found nothing to change, for example when
 	// the new values equal the old ones or no edit applies to this format.
+	// WriteFile still creates the destination in that case.
 	Changed bool
 	// Warnings reported by ExifTool.
 	Warnings []string
 }
 
 // WriteFile writes a copy of src with the edits applied to dst. src is
-// never modified. The destination is replaced atomically where the
-// platform allows it: either the complete new file is in place, or dst is
-// left as it was.
+// never modified.
 //
 // dst must not exist unless opts.Overwrite is set, and must not be src;
-// use UpdateFile to modify a file in place. dst keeps its permissions if it
-// already exists, and gets those of src otherwise.
+// use UpdateFile to modify a file in place. The result gets the permission
+// bits of the file it replaces, or of src for a new file.
+//
+// The destination is published atomically: it is either absent (or its
+// old version) or the complete new file. See UpdateFile for what replacing
+// a file implies.
+//
+// If ctx is cancelled before the result is published, nothing is changed
+// and ctx.Err() is returned. Once publishing has started, the call
+// completes and reports success.
 func (e *Engine) WriteFile(ctx context.Context, src, dst string, edits []Edit, opts WriteOptions) (WriteResult, error) {
 	return e.write(ctx, src, dst, false, edits, opts)
 }
 
-// UpdateFile applies the edits to the file at path in place. The file is
-// replaced atomically where the platform allows it, so a failure leaves the
-// original intact. If nothing changes, the file is not touched.
+// UpdateFile applies the edits to the file at path. If nothing changes,
+// the file is not touched.
+//
+// The file is replaced atomically by a new file at the same path, so a
+// failure leaves the original intact. Only the content, the permission
+// bits and (with PreserveModTime) the modification time carry over; the
+// new file has its own inode, owner, ACLs and extended attributes, and
+// other hard links to the old file keep the old content.
+//
+// Cancellation works as for WriteFile.
 func (e *Engine) UpdateFile(ctx context.Context, path string, edits []Edit, opts WriteOptions) (WriteResult, error) {
 	return e.write(ctx, path, path, true, edits, opts)
 }
 
+type writeResponse struct {
+	Status   int      `json:"status"`
+	Errors   []string `json:"errors"`
+	Warnings []string `json:"warnings"`
+}
+
 func (e *Engine) write(ctx context.Context, src, dst string, inPlace bool, edits []Edit, opts WriteOptions) (WriteResult, error) {
-	if len(edits) == 0 {
-		return WriteResult{}, errors.New("exiftool: no edits")
+	end, err := e.begin()
+	if err != nil {
+		return WriteResult{}, err
+	}
+	defer end()
+
+	reqEdits, err := encodeEdits(edits)
+	if err != nil {
+		return WriteResult{}, err
 	}
 	apiOpts, err := checkAPIOptions(opts.APIOptions)
 	if err != nil {
 		return WriteResult{}, err
 	}
-	reqEdits := make([]map[string]any, len(edits))
-	for i, ed := range edits {
-		switch ed.Op {
-		case OpSet, OpAdd, OpRemove, OpDelete:
-		default:
-			return WriteResult{}, fmt.Errorf("exiftool: edit %d: unknown operation %q", i, ed.Op)
-		}
-		v, err := encodeValue(ed.Value)
-		if err != nil {
-			return WriteResult{}, fmt.Errorf("exiftool: edit %s: %w", ed.Tag, err)
-		}
-		reqEdits[i] = map[string]any{"op": ed.Op, "tag": ed.Tag, "value": v}
-	}
-
 	absSrc, err := filepath.Abs(src)
 	if err != nil {
 		return WriteResult{}, hostErr("write", err)
@@ -125,11 +158,24 @@ func (e *Engine) write(ctx context.Context, src, dst string, inPlace bool, edits
 	if real, err := filepath.EvalSymlinks(absDst); err == nil {
 		absDst = real
 	}
+
+	// Everything from reading the source to publishing the result happens
+	// under the destination's lock, so that concurrent updates of one file
+	// are applied one after the other.
+	unlock, err := e.paths.lock(ctx, absDst)
+	if err != nil {
+		return WriteResult{}, err
+	}
+	defer unlock()
+
 	srcInfo, err := statRegular(absSrc)
 	if err != nil {
 		return WriteResult{}, hostErr("write", err)
 	}
-	mode := srcInfo.Mode().Perm()
+	attrs := filetxn.Attrs{Mode: srcInfo.Mode().Perm()}
+	if opts.PreserveModTime {
+		attrs.ModTime = srcInfo.ModTime()
+	}
 	if !inPlace {
 		dstInfo, err := os.Stat(absDst)
 		switch {
@@ -140,29 +186,25 @@ func (e *Engine) write(ctx context.Context, src, dst string, inPlace bool, edits
 		case err == nil && !dstInfo.Mode().IsRegular():
 			return WriteResult{}, hostErr("write", fmt.Errorf("%s: not a regular file", absDst))
 		case err == nil:
-			mode = dstInfo.Mode().Perm()
+			attrs.Mode = dstInfo.Mode().Perm()
 		case !errors.Is(err, fs.ErrNotExist):
 			return WriteResult{}, hostErr("write", err)
 		}
 	}
 
-	// ExifTool writes straight into a staging file next to the destination,
-	// which is then renamed over it. Nothing is buffered in memory.
-	staging, err := stagingPath(absDst)
+	// ExifTool writes straight into the staging file; nothing is buffered
+	// in memory.
+	staging, err := filetxn.New(absDst)
 	if err != nil {
 		return WriteResult{}, hostErr("write", err)
 	}
-	defer os.Remove(staging)
+	defer staging.Abort()
 
-	var res struct {
-		Result   int      `json:"result"`
-		Errors   []string `json:"errors"`
-		Warnings []string `json:"warnings"`
-	}
+	var res writeResponse
 	err = e.run(ctx, func(s *session) error {
 		inName, outName := guestName(absSrc), guestName(absDst)
 		s.fs.bind("in/"+inName, absSrc, false)
-		s.fs.bind("out/"+outName, staging, true)
+		s.fs.bind("out/"+outName, staging.Path(), true)
 		return s.call(ctx, map[string]any{
 			"op":      "write",
 			"src":     ioMount + "/in/" + inName,
@@ -175,95 +217,129 @@ func (e *Engine) write(ctx context.Context, src, dst string, inPlace bool, edits
 	if err != nil {
 		return WriteResult{}, err
 	}
-	out := WriteResult{Changed: res.Result == 1, Warnings: res.Warnings}
-	if len(res.Errors) > 0 || res.Result == 0 {
+	out := WriteResult{Changed: res.Status == 1, Warnings: res.Warnings}
+	if len(res.Errors) > 0 || res.Status == 0 {
 		return out, &Error{Op: "write", Path: absSrc, Messages: res.Errors}
 	}
 	if inPlace && !out.Changed {
 		return out, nil
 	}
 
-	var modTime time.Time
-	if opts.PreserveModTime && !editsFileModifyDate(edits) {
-		modTime = srcInfo.ModTime()
+	if e.testHookBeforeCommit != nil {
+		e.testHookBeforeCommit()
 	}
-	if err := commit(staging, absDst, mode, modTime, inPlace || opts.Overwrite); err != nil {
-		return out, hostErr("write", err)
+	// The last point at which the operation can be abandoned.
+	if err := ctx.Err(); err != nil {
+		return WriteResult{}, err
+	}
+	if err := staging.Commit(attrs, inPlace || opts.Overwrite); err != nil {
+		return WriteResult{}, hostErr("write", err)
 	}
 	return out, nil
 }
 
-func editsFileModifyDate(edits []Edit) bool {
-	for _, ed := range edits {
-		_, name, ok := strings.Cut(ed.Tag, ":")
-		if !ok {
-			name = ed.Tag
-		}
-		if strings.EqualFold(name, "FileModifyDate") {
-			return true
-		}
-	}
-	return false
+// fileTags describe the file on disk. ExifTool can "write" them, but here
+// the call decides where the file goes and WriteOptions its attributes.
+var fileTags = map[string]bool{
+	"filename": true, "directory": true, "testname": true,
+	"filemodifydate": true, "filecreatedate": true, "fileaccessdate": true,
+	"fileinodechangedate": true, "filepermissions": true, "fileattributes": true,
+	"fileuserid": true, "filegroupid": true, "hardlink": true, "symlink": true,
+	"mditemfslabel": true, "mditemfscreationdate": true,
+	"mditemusertags": true, "xattrquarantine": true,
 }
 
-func stagingPath(dst string) (string, error) {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
+// encodeEdits validates the edits and reduces them, per tag, to what
+// applying them in order amounts to: at most one Set or Delete, or one Add
+// and one Remove with disjoint items. ExifTool queues the values of
+// repeated edits instead of applying them one after the other.
+func encodeEdits(edits []Edit) ([]map[string]any, error) {
+	if len(edits) == 0 {
+		return nil, errors.New("exiftool: no edits")
 	}
-	return filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".exiftool-go-"+hex.EncodeToString(b[:])+".tmp"), nil
-}
-
-// commit makes the staging file durable and moves it to dst.
-func commit(staging, dst string, mode fs.FileMode, modTime time.Time, replace bool) error {
-	f, err := os.OpenFile(staging, os.O_RDWR, 0)
-	if err != nil {
-		return fmt.Errorf("ExifTool did not produce an output file: %w", err)
+	type tagEdits struct {
+		tag      string
+		replace  map[string]any // final Set or Delete, if any
+		add, rem []any
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(staging, mode); err != nil {
-		return err
-	}
-	if !modTime.IsZero() {
-		if err := os.Chtimes(staging, time.Time{}, modTime); err != nil {
-			return err
+	var order []*tagEdits
+	byTag := map[string]*tagEdits{}
+	for i, ed := range edits {
+		switch ed.Op {
+		case OpSet, OpAdd, OpRemove, OpDelete:
+		default:
+			return nil, fmt.Errorf("exiftool: edit %d: unknown operation %q", i, ed.Op)
 		}
-	}
-	if replace {
-		err = os.Rename(staging, dst)
-	} else {
-		// A hard link fails if dst appeared in the meantime, so an existing
-		// file is never clobbered.
-		if err = os.Link(staging, dst); err == nil {
-			os.Remove(staging)
-		} else if !errors.Is(err, fs.ErrExist) {
-			if _, statErr := os.Lstat(dst); statErr == nil {
-				err = &fs.PathError{Op: "write", Path: dst, Err: fs.ErrExist}
-			} else {
-				err = os.Rename(staging, dst)
+		name := ed.Tag
+		if i := strings.LastIndexByte(name, ':'); i >= 0 {
+			name = name[i+1:]
+		}
+		if fileTags[strings.ToLower(name)] {
+			return nil, fmt.Errorf("exiftool: edit %d: %s describes the file on disk and cannot be edited", i, ed.Tag)
+		}
+		v, err := encodeValue(ed.Value)
+		if err != nil {
+			return nil, fmt.Errorf("exiftool: edit %s: %w", ed.Tag, err)
+		}
+
+		key := strings.ToLower(ed.Tag)
+		te := byTag[key]
+		if te == nil {
+			te = &tagEdits{tag: ed.Tag}
+			byTag[key] = te
+			order = append(order, te)
+		}
+		switch ed.Op {
+		case OpSet, OpDelete:
+			te.replace = map[string]any{"op": ed.Op, "tag": ed.Tag, "value": v}
+			te.add, te.rem = nil, nil
+		case OpAdd, OpRemove:
+			if te.replace != nil {
+				return nil, fmt.Errorf("exiftool: edit %d: %s of %s after %s; use a single Set with the final value", i, ed.Op, ed.Tag, te.replace["op"])
+			}
+			items, ok := v.([]any)
+			if !ok {
+				items = []any{v}
+			}
+			for _, item := range items {
+				if ed.Op == OpAdd {
+					// A removal stays queued: ExifTool keeps one copy of an
+					// item that is both removed and added.
+					te.add = append(without(te.add, item), item)
+				} else {
+					te.add = without(te.add, item)
+					te.rem = append(without(te.rem, item), item)
+				}
 			}
 		}
 	}
-	if err != nil {
-		return err
+
+	var out []map[string]any
+	for _, te := range order {
+		switch {
+		case te.replace != nil:
+			out = append(out, te.replace)
+		default:
+			if len(te.add) > 0 {
+				out = append(out, map[string]any{"op": OpAdd, "tag": te.tag, "value": te.add})
+			}
+			if len(te.rem) > 0 {
+				out = append(out, map[string]any{"op": OpRemove, "tag": te.tag, "value": te.rem})
+			}
+		}
 	}
-	syncDir(filepath.Dir(dst))
-	return nil
+	return out, nil
 }
 
-// syncDir persists a rename on filesystems that need it. It is best effort:
-// not every platform can open a directory for syncing.
-func syncDir(dir string) {
-	if d, err := os.Open(dir); err == nil {
-		d.Sync()
-		d.Close()
+// without returns items without those equal to v.
+func without(items []any, v any) []any {
+	out := items[:0:0]
+	for _, item := range items {
+		if !reflect.DeepEqual(item, v) {
+			out = append(out, item)
+		}
 	}
+	return out
 }
 
 // encodeValue converts a Go value to the bridge's JSON representation.
@@ -274,7 +350,14 @@ func encodeValue(v any) (any, error) {
 	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
 		return v, nil
 	case []byte:
-		return map[string]any{"$binary": hex.EncodeToString(v)}, nil
+		return map[string]any{"t": "binary", "hex": hex.EncodeToString(v)}, nil
+	case Binary:
+		if v.Data == nil && v.Size > 0 {
+			return nil, errors.New("binary data was not loaded; read it with ReadOptions.Binary")
+		}
+		return encodeValue(v.Data)
+	case *Binary:
+		return encodeValue(*v)
 	case time.Time:
 		return v.Format("2006:01:02 15:04:05.999999999-07:00"), nil
 	case fmt.Stringer:
@@ -296,15 +379,15 @@ func encodeValue(v any) (any, error) {
 		if rv.Type().Key().Kind() != reflect.String {
 			return nil, fmt.Errorf("unsupported map key type %s", rv.Type().Key())
 		}
-		out := make(map[string]any, rv.Len())
+		fields := make(map[string]any, rv.Len())
 		for it := rv.MapRange(); it.Next(); {
 			e, err := encodeValue(it.Value().Interface())
 			if err != nil {
 				return nil, err
 			}
-			out[it.Key().String()] = e
+			fields[it.Key().String()] = e
 		}
-		return out, nil
+		return map[string]any{"t": "struct", "v": fields}, nil
 	case reflect.String:
 		return rv.String(), nil
 	}
