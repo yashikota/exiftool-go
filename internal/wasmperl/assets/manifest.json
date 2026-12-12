@@ -4,6 +4,6 @@
   "zeroperl_ref": "c28db5dd4fc9660e67117dfdb9f18a43623f5f3d",
   "wasi_sdk_version": "27",
   "binaryen_version": "124",
-  "wasm_sha256": "1aebf034dd26c5f1d0022d3e11d56dd004d58e8e8ad5663cad4370e7d423e6c0",
-  "cli_sha256": "a6b8018093845ac93011307bac4ab630d6604b2365fc7f66bb88c88d7dedb5ed"
+  "wasm_sha256": "b249ca86e21438cba550dced0ff0f196419a9aee0a91f6da0accef985b24d0f0",
+  "cli_sha256": "eb4dfef7e1da5297be2669f4ecd02d4d6a04417efb621093b6656fe130f286e5"
 }
