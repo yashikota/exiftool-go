@@ -33,6 +33,17 @@ jobs:
       - name: Run tests
         run: go test -v -race ./... -timeout 30m
 
+      # Compare against the native ExifTool of the same version as the
+      # bundled one, to catch anything the WebAssembly build changes.
+      - name: Differential test against native ExifTool
+        env:
+          EXIFTOOL_PERL: perl
+        run: |
+          version=$(sed -n 's/.*"exiftool_version": *"\([^"]*\)".*/\1/p' internal/wasmperl/assets/manifest.json)
+          curl -fsSL "https://github.com/exiftool/exiftool/archive/refs/tags/${version}.tar.gz" | tar -xzf - -C "$RUNNER_TEMP"
+          export EXIFTOOL_NATIVE="$RUNNER_TEMP/exiftool-${version}/exiftool"
+          go test -run TestDifferential -count=1 -timeout 10m -v .
+
   test-os:
     strategy:
       fail-fast: false

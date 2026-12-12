@@ -63,6 +63,27 @@ func TestAssetsMatchManifest(t *testing.T) {
 		t.Errorf("die: err = %v", err)
 	}
 
+	// Modules ExifTool needs at runtime are linked in: POSIX for date
+	// formatting, Storable for Encode, and the Charset and Lang data.
+	for _, mod := range []string{
+		"POSIX", "Storable", "Encode",
+		"Image::ExifTool::Charset::MacRoman",
+		"Image::ExifTool::Lang::de",
+	} {
+		out.Reset()
+		errOut.Reset()
+		if err := inst.Eval(ctx, "require "+mod+"; print 1;"); err != nil || out.String() != "1" {
+			t.Errorf("%s: err=%v stdout=%q stderr=%q", mod, err, out.String(), errOut.String())
+		}
+	}
+	out.Reset()
+	if err := inst.Eval(ctx, `use POSIX; print POSIX::strftime("%Y-%m-%d", 0, 0, 12, 3, 1, 101);`); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != "2001-02-03" {
+		t.Errorf("POSIX::strftime = %q", got)
+	}
+
 	// The guest sees the host clock.
 	out.Reset()
 	if err := inst.Eval(ctx, `print time();`); err != nil {

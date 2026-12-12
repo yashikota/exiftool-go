@@ -119,6 +119,17 @@ func TestExitCodes(t *testing.T) {
 	}
 }
 
+func TestDateFormatting(t *testing.T) {
+	jpg := filepath.Join(testdata, "test.jpg")
+	if got := tag(t, "", "DateTimeOriginal", jpg); got == "" {
+		t.Fatal("no DateTimeOriginal")
+	}
+	out := mustRun(t, "", "-d", "%Y", "-s3", "-DateTimeOriginal", jpg)
+	if strings.TrimSpace(out) != "2008" {
+		t.Errorf("-d %%Y = %q", out)
+	}
+}
+
 func TestNowIsCurrent(t *testing.T) {
 	got := tag(t, "", "Now", filepath.Join(testdata, "test.jpg"))
 	ts, err := time.Parse("2006:01:02 15:04:05-07:00", got)
