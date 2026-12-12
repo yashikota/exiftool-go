@@ -15,7 +15,7 @@ import (
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/experimental/sysfs"
-	"github.com/yashikota/exiftool-go/internal/wasmperl"
+	"github.com/yashikota/exiftool-go/v2/internal/wasmperl"
 )
 
 //go:embed bridge.pl
@@ -73,6 +73,11 @@ func newSession(ctx context.Context, rt *wasmperl.Runtime, now func() time.Time)
 	if err := s.eval(ctx, bridgeScript); err != nil {
 		s.close()
 		return nil, fmt.Errorf("load bridge: %w", err)
+	}
+	// Option names are plain identifiers, so they can be quoted with qw.
+	if err := s.eval(ctx, "ExifToolGo::allow_options(qw("+strings.Join(apiOptions, " ")+"));"); err != nil {
+		s.close()
+		return nil, fmt.Errorf("configure bridge: %w", err)
 	}
 	var res struct {
 		Version string `json:"version"`

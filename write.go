@@ -58,7 +58,8 @@ type WriteOptions struct {
 	// PreserveModTime keeps the source file's modification time on the
 	// result, like ExifTool's -P option.
 	PreserveModTime bool
-	// APIOptions sets additional ExifTool API options by name.
+	// APIOptions sets additional ExifTool API options by name, with the same
+	// restrictions as ReadOptions.APIOptions.
 	APIOptions map[string]any
 }
 
@@ -93,6 +94,10 @@ func (e *Engine) UpdateFile(ctx context.Context, path string, edits []Edit, opts
 func (e *Engine) write(ctx context.Context, src, dst string, inPlace bool, edits []Edit, opts WriteOptions) (WriteResult, error) {
 	if len(edits) == 0 {
 		return WriteResult{}, errors.New("exiftool: no edits")
+	}
+	apiOpts, err := checkAPIOptions(opts.APIOptions)
+	if err != nil {
+		return WriteResult{}, err
 	}
 	reqEdits := make([]map[string]any, len(edits))
 	for i, ed := range edits {
@@ -164,7 +169,7 @@ func (e *Engine) write(ctx context.Context, src, dst string, inPlace bool, edits
 			"dst":     ioMount + "/out/" + outName,
 			"edits":   reqEdits,
 			"raw":     opts.Raw,
-			"options": opts.APIOptions,
+			"options": apiOpts,
 		}, &res)
 	})
 	if err != nil {

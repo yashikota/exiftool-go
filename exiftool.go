@@ -25,7 +25,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yashikota/exiftool-go/internal/wasmperl"
+	"github.com/yashikota/exiftool-go/v2/internal/wasmperl"
 )
 
 // Config configures an Engine. The zero value is ready to use.

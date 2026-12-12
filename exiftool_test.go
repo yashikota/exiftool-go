@@ -491,6 +491,74 @@ func TestDeleteGroup(t *testing.T) {
 	}
 }
 
+func TestAPIOptions(t *testing.T) {
+	jpg := filepath.Join("testdata", "test.jpg")
+	// Names are case-insensitive, as in ExifTool.
+	doc := read(t, jpg, ReadOptions{Tags: []string{"FileSize"}, APIOptions: map[string]any{"byteunit": "Binary"}})
+	if got := get(t, doc, "FileSize").String(); got != "7.8 KiB" {
+		t.Errorf("FileSize with ByteUnit = %q", got)
+	}
+
+	for _, name := range []string{"Filter", "filterw", "Verbose", "HtmlDump", "TextOut", "Charset", "ListJoin", "NoSuchOption"} {
+		opts := map[string]any{name: `$ExifToolGo::pwned = 1`}
+		if _, err := testEngine.ReadFile(context.Background(), jpg, ReadOptions{APIOptions: opts}); !errors.Is(err, ErrUnsupportedOption) {
+			t.Errorf("read with %s: err = %v", name, err)
+		}
+		dst := filepath.Join(t.TempDir(), "out.jpg")
+		if _, err := testEngine.WriteFile(context.Background(), jpg, dst, []Edit{Set("Artist", "x")}, WriteOptions{APIOptions: opts}); !errors.Is(err, ErrUnsupportedOption) {
+			t.Errorf("write with %s: err = %v", name, err)
+		}
+	}
+}
+
+// Every allowed option must exist in the bundled ExifTool.
+func TestAPIOptionsExist(t *testing.T) {
+	err := testEngine.run(context.Background(), func(s *session) error {
+		code := `my $et = Image::ExifTool->new; print join(" ", grep { !exists $$et{OPTIONS}{$_} } qw(` + strings.Join(apiOptions, " ") + `));`
+		if err := s.eval(context.Background(), code); err != nil {
+			return err
+		}
+		if unknown := s.stdout.String(); unknown != "" {
+			t.Errorf("unknown ExifTool options: %s", unknown)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Requests must not leave anything behind in the reused session, even if
+// the Go-side validation is bypassed.
+func TestBridgeIsolatesRequests(t *testing.T) {
+	jpg, _ := filepath.Abs(filepath.Join("testdata", "test.jpg"))
+	err := testEngine.run(context.Background(), func(s *session) error {
+		ctx := context.Background()
+		s.fs.bind("in/test.jpg", jpg, false)
+		req := func(opts map[string]any) error {
+			var res readResponse
+			return s.call(ctx, map[string]any{"op": "read", "path": ioMount + "/in/test.jpg", "tags": []string{"FileType"}, "options": opts}, &res)
+		}
+		var be *bridgeError
+		if err := req(map[string]any{"Filter": `$ExifToolGo::pwned = 1`}); !errors.As(err, &be) || !strings.Contains(err.Error(), "unsupported API option") {
+			t.Errorf("Filter reached ExifTool: err = %v", err)
+		}
+		if err := req(map[string]any{"TimeZone": "JST-9"}); err != nil {
+			return err
+		}
+		if err := s.eval(ctx, `print defined($ExifToolGo::pwned) ? "pwned" : "", "|", $ENV{TZ} // "";`); err != nil {
+			return err
+		}
+		if got := s.stdout.String(); got != "|" {
+			t.Errorf("session state leaked: %q", got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestClose(t *testing.T) {
 	e, err := New(context.Background(), Config{CacheDir: cacheDir})
 	if err != nil {

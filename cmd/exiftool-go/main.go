@@ -9,7 +9,7 @@ import (
 	"os/signal"
 	"time"
 
-	"github.com/yashikota/exiftool-go/internal/cli"
+	"github.com/yashikota/exiftool-go/v2/internal/cli"
 )
 
 func main() {

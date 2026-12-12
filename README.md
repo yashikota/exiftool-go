@@ -15,10 +15,12 @@ ExifTool and Perl are compiled to WebAssembly with [zeroperl](https://github.com
 ## Library
 
 ```sh
-go get github.com/yashikota/exiftool-go
+go get github.com/yashikota/exiftool-go/v2
 ```
 
 ```go
+import "github.com/yashikota/exiftool-go/v2"
+
 ctx := context.Background()
 
 eng, err := exiftool.New(ctx, exiftool.Config{})
@@ -60,7 +62,7 @@ fmt.Println(res.Changed, res.Warnings)
 - `File` holds the host file's name, size, mode and modification time.
 - `Warnings` and `Errors` reported by ExifTool. They are collected independently of the selected tags, and any error is also returned as an `*exiftool.Error` together with the partial document.
 
-`ReadOptions` selects tags (`Tags`, `Exclude`, with ExifTool's group and wildcard syntax), and switches to machine-readable values (`Raw`, like `-n`), binary data (`Binary`) or structures (`Struct`). `APIOptions` passes any other [ExifTool API option](https://exiftool.org/ExifTool.html#Options).
+`ReadOptions` selects tags (`Tags`, `Exclude`, with ExifTool's group and wildcard syntax), and switches to machine-readable values (`Raw`, like `-n`), binary data (`Binary`) or structures (`Struct`). `APIOptions` passes other [ExifTool API options](https://exiftool.org/ExifTool.html#Options). Because sessions are reused, options that run Perl code (`Filter`, `FilterW`), print output of their own (`Verbose`, `HtmlDump`, ...) or conflict with the fields above are rejected with `ErrUnsupportedOption`.
 
 ### Writing
 
@@ -71,6 +73,10 @@ Edits are applied in order: `Set`, `Delete`, `Add` and `Remove` (the last two fo
 - ExifTool writes into a staging file next to the destination, which is synced and then renamed over it: either the complete new file is in place or the old one is left as it was. Nothing is buffered in memory.
 - `WriteResult.Changed` is false when ExifTool found nothing to change (for example a PDF tag on a JPEG). Warnings are returned in `WriteResult.Warnings`.
 - `PreserveModTime` keeps the source's modification time, like `-P`.
+
+### Upgrading from v1
+
+v2 is a new API. The v1 package `github.com/yashikota/exiftool-go/pkg/exiftool` stays available at the v1 tags; import `github.com/yashikota/exiftool-go/v2` to switch. `ReadMetadata` becomes `ReadFile`, `WriteMetadata`/`SetTag` become `WriteFile`/`UpdateFile` with `[]Edit`, and `New` takes a context and `Config`.
 
 ### Engine
 
@@ -86,7 +92,7 @@ Edits are applied in order: `Set`, `Delete`, `Add` and `Remove` (the last two fo
 Download a binary from [Releases](https://github.com/yashikota/exiftool-go/releases) or
 
 ```sh
-go install github.com/yashikota/exiftool-go/cmd/exiftool-go@latest
+go install github.com/yashikota/exiftool-go/v2/cmd/exiftool-go@latest
 ```
 
 `exiftool-go` is the ExifTool command-line application and accepts the same arguments:

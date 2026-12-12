@@ -29,6 +29,22 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
 
+      # Go requires major versions >= 2 to be in the module path, so a tag
+      # whose major version disagrees with go.mod would break `go get`.
+      - name: Check version against module path
+        env:
+          VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+        run: |
+          module=$(sed -n 's/^module[[:space:]]*//p' go.mod | tr -d '\r')
+          major=$(echo "$VERSION" | sed -E 's/^v([0-9]+).*/\1/')
+          suffix=$(echo "$module" | sed -nE 's#.*/v([0-9]+)$#\1#p')
+          want=${suffix:-1}
+          [ "$major" = 0 ] && [ -z "$suffix" ] && want=0
+          if [ "$major" != "$want" ]; then
+            echo "::error::$VERSION does not match module path $module (expected v$want.x)"
+            exit 1
+          fi
+
       # A tag pushed with GITHUB_TOKEN does not trigger other workflows, so a
       # manual release creates the tag here and continues in the same job.
       - name: Create tag

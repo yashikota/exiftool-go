@@ -19,7 +19,7 @@ import (
 	"strings"
 
 	"github.com/tetratelabs/wazero"
-	"github.com/yashikota/exiftool-go/internal/wasmperl"
+	"github.com/yashikota/exiftool-go/v2/internal/wasmperl"
 )
 
 // CacheDirEnv names the environment variable that sets the directory of

@@ -15,10 +15,12 @@ ExifTool と Perl を [zeroperl](https://github.com/6over3/zeroperl) で WebAsse
 ## ライブラリ
 
 ```sh
-go get github.com/yashikota/exiftool-go
+go get github.com/yashikota/exiftool-go/v2
 ```
 
 ```go
+import "github.com/yashikota/exiftool-go/v2"
+
 ctx := context.Background()
 
 eng, err := exiftool.New(ctx, exiftool.Config{})
@@ -60,7 +62,7 @@ fmt.Println(res.Changed, res.Warnings)
 - `File` はホスト上のファイル名・サイズ・モード・更新日時です。
 - `Warnings` と `Errors` は ExifTool の診断です。タグの選択とは独立に収集され、エラーがあれば部分的な `Document` と一緒に `*exiftool.Error` も返ります。
 
-`ReadOptions` ではタグの選択（`Tags`・`Exclude`。ExifTool のグループ指定やワイルドカードが使えます）、機械処理向けの値（`Raw`、`-n` 相当）、バイナリデータ（`Binary`）、構造体（`Struct`）を指定できます。その他の [ExifTool API オプション](https://exiftool.org/ExifTool.html#Options) は `APIOptions` で渡せます。
+`ReadOptions` ではタグの選択（`Tags`・`Exclude`。ExifTool のグループ指定やワイルドカードが使えます）、機械処理向けの値（`Raw`、`-n` 相当）、バイナリデータ（`Binary`）、構造体（`Struct`）を指定できます。その他の [ExifTool API オプション](https://exiftool.org/ExifTool.html#Options) は `APIOptions` で渡せます。ただしセッションを使い回すため、Perl コードとして実行されるもの（`Filter`・`FilterW`）、独自に出力するもの（`Verbose`・`HtmlDump` など）、上記のフィールドと競合するものは `ErrUnsupportedOption` で拒否します。
 
 ### 書き込み
 
@@ -71,6 +73,10 @@ fmt.Println(res.Changed, res.Warnings)
 - ExifTool は出力先と同じディレクトリのステージングファイルに直接書き込み、同期後にリネームで置き換えます。新しいファイルが完全な形で置かれるか、元のファイルがそのまま残るかのどちらかです。データ全体をメモリに載せることもありません。
 - ExifTool が変更すべきものを見つけなかった場合（JPEG に PDF タグを指定した場合など）、`WriteResult.Changed` は false です。警告は `WriteResult.Warnings` に入ります。
 - `PreserveModTime` で元ファイルの更新日時を保持します（`-P` 相当）。
+
+### v1 からの移行
+
+v2 は API を一新しています。v1 のパッケージ `github.com/yashikota/exiftool-go/pkg/exiftool` は v1 のタグで引き続き使えます。移行するには `github.com/yashikota/exiftool-go/v2` を import してください。`ReadMetadata` は `ReadFile` に、`WriteMetadata`・`SetTag` は `[]Edit` を受け取る `WriteFile`・`UpdateFile` になり、`New` は context と `Config` を受け取ります。
 
 ### Engine
 
@@ -86,7 +92,7 @@ fmt.Println(res.Changed, res.Warnings)
 [Releases](https://github.com/yashikota/exiftool-go/releases) からバイナリをダウンロードするか、
 
 ```sh
-go install github.com/yashikota/exiftool-go/cmd/exiftool-go@latest
+go install github.com/yashikota/exiftool-go/v2/cmd/exiftool-go@latest
 ```
 
 `exiftool-go` は ExifTool のコマンドラインアプリケーションそのもので、同じ引数を受け付けます。

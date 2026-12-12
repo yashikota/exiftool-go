@@ -27,7 +27,10 @@ type ReadOptions struct {
 	Struct bool
 	// APIOptions sets additional ExifTool API options by name, for example
 	// {"Unknown": 1} or {"DateFormat": "%Y-%m-%d"}.
-	// See https://exiftool.org/ExifTool.html#Options.
+	// See https://exiftool.org/ExifTool.html#Options. Options that run Perl
+	// code (Filter, FilterW), produce output of their own (Verbose,
+	// HtmlDump, ...) or conflict with the fields above are rejected with
+	// ErrUnsupportedOption.
 	APIOptions map[string]any
 }
 
@@ -48,6 +51,10 @@ type readResponse struct {
 // If ExifTool reports an error (for example an unknown or corrupt file),
 // ReadFile returns both the partial Document and an *Error.
 func (e *Engine) ReadFile(ctx context.Context, path string, opts ReadOptions) (*Document, error) {
+	apiOpts, err := checkAPIOptions(opts.APIOptions)
+	if err != nil {
+		return nil, err
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, hostErr("read "+path, err)
@@ -78,7 +85,7 @@ func (e *Engine) ReadFile(ctx context.Context, path string, opts ReadOptions) (*
 			"raw":     opts.Raw,
 			"binary":  opts.Binary,
 			"struct":  opts.Struct,
-			"options": opts.APIOptions,
+			"options": apiOpts,
 		}, &res)
 	})
 	if err != nil {

@@ -1,4 +1,4 @@
-module github.com/yashikota/exiftool-go
+module github.com/yashikota/exiftool-go/v2
 
 go 1.25.3
 

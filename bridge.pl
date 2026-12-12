@@ -22,8 +22,15 @@ my $decoder = JSON::PP->new->utf8;
 my $encoder = JSON::PP->new->canonical;
 our $with_data = 1; # include binary data in read responses
 
+# API options a request may set, sent by Go when the session starts.
+my %allowed_options;
+sub allow_options { %allowed_options = map { $_ => 1 } @_ }
+
 sub run {
     my ($json) = @_;
+    # The session is reused, so nothing a request does may outlive it. The
+    # TimeZone option sets the process-wide $ENV{TZ}.
+    my $tz = $ENV{TZ};
     my $res = eval {
         my $req = to_bytes($decoder->decode($json));
         my $op = $req->{op} // '';
@@ -36,6 +43,10 @@ sub run {
         my $err = $@ || 'unknown error';
         $err =~ s/\s+\z//;
         $res = { fatal => $err };
+    }
+    if (($ENV{TZ} // '') ne ($tz // '')) {
+        if (defined $tz) { $ENV{TZ} = $tz } else { delete $ENV{TZ} }
+        eval { require POSIX; POSIX::tzset() };
     }
     print $encoder->encode($res);
 }
@@ -117,6 +128,11 @@ sub diagnostics {
 sub common_options {
     my ($et, $req) = @_;
     my $opts = $req->{options} || {};
+    # Go validates the options too; this is the last line of defense
+    # against options such as Filter, whose values are evaluated as code.
+    for my $name (keys %$opts) {
+        die "unsupported API option '$name'\n" unless $allowed_options{$name};
+    }
     $et->Options(%$opts) if %$opts;
 }
 
