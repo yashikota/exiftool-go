@@ -578,6 +578,49 @@ func TestBridgeIsolatesRequests(t *testing.T) {
 }
 
 // DateFormat goes through POSIX::strftime in ExifTool.
+// The pure-Perl POSIX stub behind DateFormat formatting.
+func TestPosixStub(t *testing.T) {
+	err := testEngine.run(context.Background(), func(s *session) error {
+		if err := s.eval(context.Background(), `
+use POSIX;
+print POSIX::strftime("%Y-%m-%d %H:%M:%S|%s|%z|%Z", 5, 4, 3, 2, 1, 101), "\n";
+print POSIX::strftime("%Y-%m-%d %s", 0, 0, 0, 1, 0, 60), "\n";
+print POSIX::strftime("%Y-%m-%d %s", 0, 0, 0, 1, 0, 140), "\n";
+print POSIX::strftime("%Y-%m-%d", 0, 0, 0, 0, 0, 108), "\n";
+`); err != nil {
+			return err
+		}
+		lines := strings.Split(strings.TrimSpace(s.stdout.String()), "\n")
+		want := []string{
+			"2001-02-02 03:04:05|981083045|+0000|UTC",
+			"1960-01-01 -315619200",
+			"2040-01-01 2208988800",
+			"2007-12-31",
+		}
+		if !slices.Equal(lines, want) {
+			t.Errorf("got %q, want %q", lines, want)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDateFormatValues(t *testing.T) {
+	jpg := copyTestdata(t, "test.jpg", "dates.jpg")
+	update(t, jpg, Set("EXIF:DateTimeOriginal", "1960:01:02 03:04:05"))
+	doc := read(t, jpg, ReadOptions{Tags: []string{"DateTimeOriginal"}, APIOptions: map[string]any{"DateFormat": "%s"}})
+	if got := get(t, doc, "DateTimeOriginal").String(); got != "-315521755" {
+		t.Errorf("%%s = %q, want -315521755", got)
+	}
+	update(t, jpg, Set("EXIF:DateTimeOriginal", "2040:01:02 03:04:05"))
+	doc = read(t, jpg, ReadOptions{Tags: []string{"DateTimeOriginal"}, APIOptions: map[string]any{"DateFormat": "%Y-%m-%d"}})
+	if got := get(t, doc, "DateTimeOriginal").String(); got != "2040-01-02" {
+		t.Errorf("DateTimeOriginal = %q", got)
+	}
+}
+
 func TestDateFormatOption(t *testing.T) {
 	doc := read(t, filepath.Join("testdata", "test.jpg"), ReadOptions{
 		Tags:       []string{"DateTimeOriginal"},
@@ -748,7 +791,9 @@ func TestEditSemantics(t *testing.T) {
 		{"set delete", []Edit{Set(tag, "a"), Delete(tag)}, nil},
 		{"delete set", []Edit{Delete(tag), Set(tag, "a")}, []string{"a"}},
 		{"add add", []Edit{Add(tag, "a"), Add(tag, "b")}, []string{"x", "y", "a", "b"}},
-		{"add remove", []Edit{Add(tag, "a"), Remove(tag, "a")}, []string{"x", "y"}},
+		// Queued edits interact as ExifTool decides, not sequentially:
+		// the values are queued and applied together at write time.
+		{"add remove (upstream)", []Edit{Add(tag, "a"), Remove(tag, "a")}, []string{"x", "y", "a"}},
 		{"remove existing then add it back", []Edit{Remove(tag, "x"), Add(tag, "x")}, []string{"x", "y"}},
 		{"remove missing then add it", []Edit{Remove(tag, "a"), Add(tag, "a")}, []string{"x", "y", "a"}},
 		{"remove remove", []Edit{Remove(tag, "x"), Remove(tag, "y")}, nil},
@@ -768,16 +813,11 @@ func TestEditSemantics(t *testing.T) {
 		})
 	}
 
-	// Combinations that cannot be applied in one ExifTool write are refused.
+	// Overlapping tags keep their order: ExifTool sees the edits as given.
 	jpg := copyTestdata(t, "test.jpg", "r.jpg")
-	for _, edits := range [][]Edit{
-		{Set(tag, "a"), Add(tag, "b")},
-		{Delete(tag), Add(tag, "a")},
-		{Set(tag, "a"), Remove(tag, "a")},
-	} {
-		if _, err := testEngine.UpdateFile(context.Background(), jpg, edits, WriteOptions{}); err == nil || errors.Is(err, ErrExifTool) {
-			t.Errorf("%v: err = %v, want a usage error", edits, err)
-		}
+	update(t, jpg, Set("EXIF:Artist", "A"), Delete("EXIF:all"), Set("EXIF:Artist", "B"))
+	if got := get(t, read(t, jpg, ReadOptions{}), "Artist").String(); got != "B" {
+		t.Errorf("Artist = %q, want B", got)
 	}
 	// Scalar tags behave the same way.
 	update(t, jpg, Set("EXIF:Artist", "a"), Set("EXIF:Artist", "b"))
@@ -903,6 +943,13 @@ func BenchmarkNewEngine(b *testing.B) {
 	}
 }
 
+func TestMaxResponseBytes(t *testing.T) {
+	e := newEngine(t, Config{MaxResponseBytes: 64})
+	if _, err := e.ReadFile(context.Background(), filepath.Join("testdata", "test.jpg"), ReadOptions{}); !errors.Is(err, errResponseTooLarge) {
+		t.Errorf("err = %v, want errResponseTooLarge", err)
+	}
+}
+
 func TestEncodeValue(t *testing.T) {
 	ts := time.Date(2024, 5, 6, 7, 8, 9, 0, time.FixedZone("", 9*3600))
 	for _, tc := range []struct {
@@ -934,12 +981,29 @@ func TestEncodeValue(t *testing.T) {
 	if _, err := encodeValue(Binary{Size: 10}); err == nil {
 		t.Error("Binary without data accepted")
 	}
+	if _, err := encodeValue((*Binary)(nil)); err == nil {
+		t.Error("nil *Binary accepted")
+	}
+	cyclic := []any{nil}
+	cyclic[0] = cyclic
+	if _, err := encodeValue(cyclic); err == nil {
+		t.Error("cyclic value accepted")
+	}
+	cyclicMap := map[string]any{}
+	cyclicMap["self"] = cyclicMap
+	if _, err := encodeValue(cyclicMap); err == nil {
+		t.Error("cyclic map accepted")
+	}
 }
 
 func TestDecodeValue(t *testing.T) {
 	var wire any
 	json.Unmarshal([]byte(`[{"t":"struct","v":{"t":"binary","hex":"00","n":{"t":"binary","size":2,"hex":"0102"}}},{"t":"binary","size":5}]`), &wire)
-	got := decodeValue(wire).([]any)
+	decoded, err := decodeValue(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decoded.([]any)
 	st := got[0].(map[string]any)
 	if st["t"] != "binary" || st["hex"] != "00" {
 		t.Errorf("struct fields = %#v", st)
@@ -949,5 +1013,28 @@ func TestDecodeValue(t *testing.T) {
 	}
 	if b, ok := got[1].(Binary); !ok || b.Size != 5 || b.Data != nil {
 		t.Errorf("binary without data = %#v", got[1])
+	}
+
+	for _, bad := range []string{
+		`{"t":"wat"}`,                          // unknown node type
+		`{"x":1}`,                              // no type at all
+		`{"t":"binary"}`,                       // missing size
+		`{"t":"binary","size":-1}`,             // negative size
+		`{"t":"binary","size":3,"hex":"0102"}`, // size/data mismatch
+		`{"t":"binary","size":1,"hex":"zz"}`,   // invalid hex
+		`{"t":"binary","size":1,"extra":2}`,    // unexpected field
+		`{"t":"struct"}`,                       // missing value
+		`{"t":"struct","v":[]}`,                // value is not an object
+		`42`,                                   // bare number
+		`true`,                                 // bare bool
+		`null`,                                 // null
+	} {
+		var v any
+		if err := json.Unmarshal([]byte(bad), &v); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := decodeValue(v); err == nil {
+			t.Errorf("decodeValue(%s) accepted", bad)
+		}
 	}
 }

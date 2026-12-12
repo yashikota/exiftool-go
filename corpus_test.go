@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -12,7 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -111,7 +114,213 @@ func TestCorpusReadWrite(t *testing.T) {
 			if got := get(t, out, "FileType").String(); got != c.fileType {
 				t.Errorf("FileType after write = %q", got)
 			}
+			assertOtherTagsUnchanged(t, doc, out)
 		})
+	}
+}
+
+// preferredTags returns one tag per group:name, the preferred one.
+func preferredTags(doc *Document) map[string]Tag {
+	out := map[string]Tag{}
+	for _, tag := range doc.Tags {
+		key := tag.Group1 + ":" + tag.Name
+		if _, seen := out[key]; !seen || tag.Key == tag.Name {
+			out[key] = tag
+		}
+	}
+	return out
+}
+
+// assertOtherTagsUnchanged checks that writing changed only the title
+// (and the dates ExifTool refreshes on write), nothing else.
+func assertOtherTagsUnchanged(t *testing.T, before, after *Document) {
+	t.Helper()
+	// ExifTool rewrites the toolkit string, shifts data offsets, folds
+	// extended XMP into the main packet, and refreshes modification
+	// dates when it writes.
+	skip := func(tag Tag) bool {
+		return tag.Group1 == "System" ||
+			strings.Contains(tag.Name, "Title") ||
+			strings.Contains(tag.Name, "ModifyDate") ||
+			tag.Name == "XMPToolkit" ||
+			tag.Name == "HasExtendedXMP" ||
+			strings.HasSuffix(tag.Name, "Offset") ||
+			strings.HasSuffix(tag.Name, "Offsets") ||
+			strings.HasSuffix(tag.Name, "Start")
+	}
+	b, a := preferredTags(before), preferredTags(after)
+	for key, bt := range b {
+		if skip(bt) {
+			continue
+		}
+		at, ok := a[key]
+		if !ok {
+			t.Errorf("%s: lost on write", key)
+			continue
+		}
+		if !reflect.DeepEqual(bt.Value, at.Value) {
+			t.Errorf("%s: before %q, after write %q", key, bt.Value, at.Value)
+		}
+	}
+	for key, at := range a {
+		if _, ok := b[key]; !ok && !skip(at) {
+			t.Errorf("%s: appeared on write: %q", key, at.Value)
+		}
+	}
+}
+
+// TestDifferentialNativeAPI runs the same bridge under a native Perl
+// with the native ExifTool library and compares the wire responses
+// exactly: no CLI representation differences are absorbed.
+// EXIFTOOL_NATIVE_LIB is the lib directory holding Image/ExifTool.pm.
+func TestDifferentialNativeAPI(t *testing.T) {
+	lib := os.Getenv("EXIFTOOL_NATIVE_LIB")
+	if lib == "" {
+		t.Skip("EXIFTOOL_NATIVE_LIB not set")
+	}
+	perl := os.Getenv("EXIFTOOL_PERL")
+	if perl == "" {
+		perl = "perl"
+	}
+	bridgeAbs, err := filepath.Abs("bridge.pl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	harnessAbs, err := filepath.Abs(filepath.Join("testdata", "native_bridge.pl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range corpus {
+		t.Run(c.name, func(t *testing.T) {
+			nativeAbs, _ := filepath.Abs(corpusPath(c.name))
+			reqFor := func(path string) map[string]any {
+				return map[string]any{
+					"op": "read", "path": path, "tags": []string{}, "exclude": []string{},
+					"raw": false, "binary": false, "struct": false, "options": map[string]any{},
+				}
+			}
+			data, _ := json.Marshal(reqFor(nativeAbs))
+			reqFile := filepath.Join(t.TempDir(), "request.json")
+			if err := os.WriteFile(reqFile, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(perl, harnessAbs, reqFile)
+			cmd.Env = append(os.Environ(), "EXIFTOOL_NATIVE_LIB="+lib, "BRIDGE_PL="+bridgeAbs)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("native bridge: %v", err)
+			}
+			var nativeResp any
+			if err := json.Unmarshal(out, &nativeResp); err != nil {
+				t.Fatalf("native response: %v (%s)", err, out)
+			}
+			if m, ok := nativeResp.(map[string]any); ok {
+				if res, ok := m["result"]; ok {
+					nativeResp = res // s.call already unwraps the result
+				}
+			}
+
+			guestPath := ioMount + "/in/" + guestName(nativeAbs)
+			var wasmResp any
+			err = testEngine.run(context.Background(), func(s *session) error {
+				s.fs.bind("in/"+guestName(nativeAbs), nativeAbs, false)
+				return s.call(context.Background(), reqFor(guestPath), &wasmResp)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			nativeResp = normalizeWire(nativeResp, nativeAbs, guestPath)
+			wasmResp = normalizeWire(wasmResp, nativeAbs, guestPath)
+			if !reflect.DeepEqual(nativeResp, wasmResp) {
+				for _, d := range wireDiff(nativeResp, wasmResp) {
+					t.Error(d)
+				}
+			}
+		})
+	}
+}
+
+// wireDiff describes the first differences between two bridge responses.
+func wireDiff(native, wasm any) []string {
+	tagsOf := func(v any) ([]any, map[string]any) {
+		m, _ := v.(map[string]any)
+		if res, ok := m["result"].(map[string]any); ok {
+			m = res
+		}
+		tags, _ := m["tags"].([]any)
+		byKey := map[string]any{}
+		for _, e := range tags {
+			if em, ok := e.(map[string]any); ok {
+				byKey[fmt.Sprint(em["key"])] = em["value"]
+			}
+		}
+		return tags, byKey
+	}
+	nt, nm := tagsOf(native)
+	wt, wm := tagsOf(wasm)
+	var out []string
+	if len(nt) != len(wt) {
+		out = append(out, fmt.Sprintf("tag count: native %d, wasm %d", len(nt), len(wt)))
+	}
+	for k, nv := range nm {
+		wv, ok := wm[k]
+		if !ok {
+			out = append(out, k+": wasm only missing")
+		} else if !reflect.DeepEqual(nv, wv) {
+			out = append(out, fmt.Sprintf("%s: native %#v, wasm %#v", k, nv, wv))
+		}
+	}
+	for k := range wm {
+		if _, ok := nm[k]; !ok {
+			out = append(out, k+": wasm only")
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, fmt.Sprintf("responses differ elsewhere: native %#v, wasm %#v", native, wasm))
+	}
+	return out
+}
+
+// normalizeWire drops System tags (host file facts differ by
+// construction) and replaces file paths with a placeholder.
+func normalizeWire(v any, nativeAbs, guestPath string) any {
+	switch v := v.(type) {
+	case []any:
+		for i := range v {
+			v[i] = normalizeWire(v[i], nativeAbs, guestPath)
+		}
+		return v
+	case map[string]any:
+		if tags, ok := v["tags"].([]any); ok {
+			kept := tags[:0]
+			for _, e := range tags {
+				if m, ok := e.(map[string]any); ok && m["group1"] == "System" {
+					continue
+				}
+				kept = append(kept, e)
+			}
+			// Composite tags are appended in an order that can vary;
+			// compare by key.
+			sort.SliceStable(kept, func(i, j int) bool {
+				ki, _ := kept[i].(map[string]any)["key"].(string)
+				kj, _ := kept[j].(map[string]any)["key"].(string)
+				return ki < kj
+			})
+			v["tags"] = kept
+		}
+		for k := range v {
+			v[k] = normalizeWire(v[k], nativeAbs, guestPath)
+		}
+		return v
+	case string:
+		s := strings.ReplaceAll(v, nativeAbs, "$FILE")
+		s = strings.ReplaceAll(s, filepath.ToSlash(nativeAbs), "$FILE")
+		s = strings.ReplaceAll(s, guestPath, "$FILE")
+		return normDate(s) // native prints local time, the guest UTC
+	default:
+		return v
 	}
 }
 
@@ -156,8 +365,9 @@ func TestDifferential(t *testing.T) {
 			}
 
 			// The CLI's JSON output is an object: one value per
-			// group:name, the preferred tag. Compare the same view.
-			nativeTags := map[string]string{}
+			// group:name, the preferred tag. Compare the same view,
+			// value by value.
+			nativeTags := map[string]any{}
 			var nativeDiag []string
 			for _, kv := range native {
 				group, name, _ := strings.Cut(kv.key, ":")
@@ -168,28 +378,29 @@ func TestDifferential(t *testing.T) {
 					nativeDiag = append(nativeDiag, fmt.Sprint(kv.value))
 				default:
 					if _, seen := nativeTags[kv.key]; !seen {
-						nativeTags[kv.key] = nativeValue(kv.value)
+						nativeTags[kv.key] = kv.value
 					}
 				}
 			}
-			wasmTags := map[string]string{}
+			wasmTags := map[string]Tag{}
 			for _, tag := range doc.Tags {
 				if tag.Group1 == "System" {
 					continue
 				}
 				key := tag.Group1 + ":" + tag.Name
 				if _, seen := wasmTags[key]; !seen || tag.Key == tag.Name {
-					wasmTags[key] = wasmValue(tag.Value)
+					wasmTags[key] = tag
 				}
 			}
 			for key, want := range nativeTags {
-				if got, ok := wasmTags[key]; !ok || got != want {
-					t.Errorf("%s: native %s, wasm %s (present %v)", key, want, got, ok)
+				tag, ok := wasmTags[key]
+				if !ok || !equalValue(want, tag.Value) {
+					t.Errorf("%s: native %#v, wasm %#v (present %v)", key, want, tag.Value, ok)
 				}
 			}
-			for key, got := range wasmTags {
+			for key, tag := range wasmTags {
 				if _, ok := nativeTags[key]; !ok {
-					t.Errorf("%s: wasm only: %s", key, got)
+					t.Errorf("%s: wasm only: %#v", key, tag.Value)
 				}
 			}
 			diag := append(append([]string{}, doc.Errors...), doc.Warnings...)
@@ -235,58 +446,52 @@ func orderedJSON(data []byte) ([]keyValue, error) {
 	return kvs, nil
 }
 
-// nativeValue and wasmValue render both sides the same way, absorbing the
-// differences in representation that are not differences in value: the
-// CLI's JSON numbers and booleans, and single-item lists, which JSON
-// represents bare but the library returns as a list.
-func nativeValue(v any) string {
-	switch v := v.(type) {
+// equalValue compares a native CLI JSON value with a library value.
+// Representation differences of the CLI are absorbed (JSON numbers and
+// booleans, single-item lists written bare, local time zones); values
+// themselves are compared exactly, so "00123" != "123" as strings.
+func equalValue(native, wasm any) bool {
+	if list, isList := native.([]any); isList && len(list) != 1 {
+		wl, ok := wasm.([]any)
+		if !ok || len(wl) != len(list) {
+			return false
+		}
+		for i := range list {
+			if !equalValue(list[i], wl[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if wl, isList := wasm.([]any); isList && len(wl) == 1 {
+		return equalValue(native, wl[0])
+	}
+	if nl, isList := native.([]any); isList { // len 1: CLI writes it bare
+		return equalValue(nl[0], wasm)
+	}
+	switch n := native.(type) {
 	case bool:
-		if v {
-			return "True" // Perl prints True/False
-		}
-		return "False"
-	case []any:
-		if len(v) == 1 {
-			return nativeValue(v[0])
-		}
-		parts := make([]string, len(v))
-		for i, e := range v {
-			parts[i] = nativeValue(e)
-		}
-		return "[" + strings.Join(parts, "|") + "]"
+		s, ok := wasm.(string)
+		return ok && ((n && s == "True") || (!n && s == "False"))
 	case json.Number:
-		return normNumber(v.String())
+		s, ok := wasm.(string)
+		return ok && normNumber(n.String()) == normNumber(normDate(s))
 	case string:
-		s := strings.TrimPrefix(v, "base64:")
-		if s == "true" {
-			return "True"
+		s := strings.TrimPrefix(n, "base64:")
+		if b, ok := wasm.(Binary); ok {
+			if strings.HasPrefix(s, "(Binary data ") {
+				var size int64
+				if _, err := fmt.Sscanf(s, "(Binary data %d bytes", &size); err == nil {
+					return size == b.Size
+				}
+			}
+			data, err := base64.StdEncoding.DecodeString(s)
+			return err == nil && (b.Data == nil || bytes.Equal(data, b.Data)) && int64(len(data)) == b.Size
 		}
-		if s == "false" {
-			return "False"
-		}
-		return normNumber(normDate(s))
+		ws, ok := wasm.(string)
+		return ok && normDate(s) == normDate(ws)
 	}
-	return fmt.Sprint(v)
-}
-
-func wasmValue(v any) string {
-	switch v := v.(type) {
-	case []any:
-		if len(v) == 1 {
-			return wasmValue(v[0])
-		}
-		parts := make([]string, len(v))
-		for i, e := range v {
-			parts[i] = wasmValue(e)
-		}
-		return "[" + strings.Join(parts, "|") + "]"
-	case Binary:
-		return fmt.Sprintf("(Binary data %d bytes, use -b option to extract)", v.Size)
-	case string:
-		return normNumber(normDate(v))
-	}
-	return fmt.Sprint(v)
+	return false
 }
 
 // normDate converts a date/time with a zone offset to UTC: the native CLI

@@ -42,6 +42,7 @@ jobs:
           version=$(sed -n 's/.*"exiftool_version": *"\([^"]*\)".*/\1/p' internal/wasmperl/assets/manifest.json)
           curl -fsSL "https://github.com/exiftool/exiftool/archive/refs/tags/${version}.tar.gz" | tar -xzf - -C "$RUNNER_TEMP"
           export EXIFTOOL_NATIVE="$RUNNER_TEMP/exiftool-${version}/exiftool"
+          export EXIFTOOL_NATIVE_LIB="$RUNNER_TEMP/exiftool-${version}/lib"
           go test -run TestDifferential -count=1 -timeout 10m -v .
 
   test-os:
