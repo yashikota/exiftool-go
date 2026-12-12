@@ -16,5 +16,9 @@ archives:
       - goos: windows
         formats: [zip]
 
+release:
+  # Re-running a failed release replaces assets it already uploaded.
+  replace_existing_artifacts: true
+
 checksum:
   name_template: checksums.txt

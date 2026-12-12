@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -130,13 +129,19 @@ type bridgeError struct{ msg string }
 
 func (e *bridgeError) Error() string { return "exiftool: internal error: " + e.msg }
 
-// call sends a request to the bridge and decodes the result into out.
+// call sends a request to the bridge and decodes the result into out. The
+// request JSON goes through a file in the session's scratch directory
+// instead of being hex-encoded into the evaluated code, which would
+// double its size in guest memory for large binary values.
 func (s *session) call(ctx context.Context, req any, out any) error {
 	data, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}
-	code := `ExifToolGo::run(pack("H*", "` + hex.EncodeToString(data) + `"));`
+	if err := os.WriteFile(filepath.Join(s.tmpDir, "tmp", "request.json"), data, 0o600); err != nil {
+		return hostErr("write request", err)
+	}
+	code := `ExifToolGo::run(do { open(my $fh, "<", "/tmp/request.json") or die "cannot read request: $!"; local $/; <$fh> });`
 	if err := s.eval(ctx, code); err != nil {
 		return err
 	}
