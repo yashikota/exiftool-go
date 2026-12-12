@@ -66,7 +66,7 @@ fmt.Println(res.Changed, res.Warnings)
 
 ### 書き込み
 
-編集は指定順に適用されます。`Set`・`Delete`・`Add`・`Remove`（後の 2 つはリストの要素操作）があります。値には文字列、数値、真偽値、`time.Time`、バイナリ用の `[]byte`、リスト用のスライス、構造体用の map を使えます。
+編集は1回の書き込みに対して予約されます（後の `Set` や `Delete` は同じタグへの予約済みの値を破棄します）。`Set`・`Delete`・`Add`・`Remove`（後の 2 つはリストの要素操作）があります。値には文字列、数値、真偽値、`time.Time`、バイナリ用の `[]byte`、リスト用のスライス、構造体用の map を使えます。
 
 - `WriteFile(src, dst)` は `src` を変更しません。`Overwrite` を指定しない限り `dst` が既に存在するとエラーです。
 - `UpdateFile(path)` はファイルをその場で更新します。変更がなければファイルには触れません。
@@ -81,7 +81,7 @@ v2 は API を一新しています。v1 のパッケージ `github.com/yashikot
 ### Engine
 
 - `New` はモジュールを一度だけコンパイルし（数秒）、セッションを起動します。`Config.CacheDir` を指定するとコンパイル結果をディスクに保存し、以降のプロセスは約 1 秒で起動します。
-- `Engine` は並行利用できます。`Config.MaxSessions` で並列に動かす ExifTool インタプリタ数を指定します（既定 1、1 つあたり数十 MiB）。同じ出力先パスへの操作は 1 つの Engine 内で直列化されます。`Config.MaxMemory` でインタプリタごとのメモリ上限を指定できます。
+- `Engine` は並行利用できます。`Config.MaxSessions` で並列に動かす ExifTool インタプリタ数を指定します（既定 1、1 つあたり数十 MiB）。同じ出力先パスへの操作は 1 つの Engine 内で直列化されます。`Config.MaxMemory` でインタプリタごとのメモリ上限を、`Config.MaxResponseBytes` でホスト側に保持する1応答の上限を指定できます（既定 64 MiB）。
 - すべての操作は `context.Context` を受け取ります。キャンセルすると ExifTool の実行が中断され、そのセッションは破棄・再生成されます。
 - `Close` は新しい操作を拒否し、実行中の操作を待ってからすべてを解放します。以降の呼び出しは `ErrClosed` を返します。
 - ExifTool はホストの時計を使います（テスト用に `Config.Now` で差し替え可能）。サンドボックスにはタイムゾーンデータベースがないため、ローカル時刻は UTC です。

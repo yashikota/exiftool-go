@@ -21,6 +21,9 @@ var ErrUnsupportedOption = errors.New("exiftool: unsupported API option")
 //     Struct and the deprecated List, ListSep, XMPShorthand)
 //   - options that change how the sandboxed file names are opened
 //     (CharsetFileName, LargeFileSupport, WindowsLongPath, WindowsWideFile)
+//   - options whose effect the bridge cannot represent (SavePath and
+//     SaveFormat add group families beyond the two Document exposes,
+//     StructFormat changes structures from hash references to text)
 var apiOptions = []string{
 	"ByteOrder", "ByteUnit",
 	"CharsetEXIF", "CharsetID3", "CharsetIPTC", "CharsetPhotoshop", "CharsetQuickTime", "CharsetRIFF",
@@ -32,8 +35,8 @@ var apiOptions = []string{
 	"KeepUTCTime", "Lang", "LimitLongValues", "ListSplit", "MakerNotes",
 	"MissingTagValue", "NoMandatory", "NoMultiExif", "NoPDFList", "NoWarning",
 	"Password", "QuickTimeHandler", "QuickTimePad", "QuickTimeUTC",
-	"RequestAll", "RequestTags", "SaveBin", "SaveFormat", "SavePath", "ScanForXMP",
-	"StrictDate", "StructFormat", "SystemTags", "SystemTimeRes", "TimeZone",
+	"RequestAll", "RequestTags", "SaveBin", "ScanForXMP",
+	"StrictDate", "SystemTags", "SystemTimeRes", "TimeZone",
 	"Unknown", "UserParam", "Validate", "WriteMode", "XMPAutoConv",
 }
 

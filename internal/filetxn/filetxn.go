@@ -16,6 +16,7 @@
 package filetxn
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -37,13 +38,15 @@ type Staging struct {
 	dst  string
 }
 
-// New reserves a staging path in dst's directory.
+// New reserves a staging path in dst's directory. The name does not
+// depend on dst's name, so a destination with a near-maximum file name
+// still works.
 func New(dst string) (*Staging, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return nil, err
 	}
-	name := "." + filepath.Base(dst) + ".exiftool-go-" + hex.EncodeToString(b[:]) + ".tmp"
+	name := ".exiftool-go-" + hex.EncodeToString(b[:]) + ".tmp"
 	return &Staging{path: filepath.Join(filepath.Dir(dst), name), dst: dst}, nil
 }
 
@@ -64,7 +67,12 @@ type Attrs struct {
 
 // Commit syncs the staging file and moves it to the destination. With
 // replace=false it fails with fs.ErrExist if the destination exists.
-func (s *Staging) Commit(attrs Attrs, replace bool) error {
+//
+// The commit point is the rename itself: ctx is checked immediately
+// before it, after the sync. A cancellation that arrives during the sync
+// therefore still prevents publishing, but once the rename has happened
+// Commit reports success even if ctx is cancelled.
+func (s *Staging) Commit(ctx context.Context, attrs Attrs, replace bool) error {
 	f, err := os.OpenFile(s.path, os.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("open staging file: %w", err)
@@ -81,6 +89,9 @@ func (s *Staging) Commit(attrs Attrs, replace bool) error {
 		err = cerr
 	}
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 

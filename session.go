@@ -23,17 +23,51 @@ var bridgeScript string
 // ioMount is where the per-operation files appear in the guest.
 const ioMount = "/io"
 
+// errResponseTooLarge is returned when a bridge response exceeds
+// Config.MaxResponseBytes.
+var errResponseTooLarge = errors.New("exiftool: response exceeds MaxResponseBytes")
+
+// cappedBuffer is an io.Writer that refuses data beyond a limit, so a
+// session's host-side buffers cannot grow without bound. Reset also
+// releases an oversized buffer instead of keeping its capacity.
+type cappedBuffer struct {
+	buf      bytes.Buffer
+	limit    int64
+	exceeded bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if b.limit > 0 && int64(b.buf.Len()+len(p)) > b.limit {
+		b.exceeded = true
+		return 0, errResponseTooLarge
+	}
+	return b.buf.Write(p)
+}
+
+func (b *cappedBuffer) Reset() {
+	if b.buf.Cap() > 1<<20 {
+		b.buf = bytes.Buffer{}
+	} else {
+		b.buf.Reset()
+	}
+	b.exceeded = false
+}
+
+func (b *cappedBuffer) String() string { return b.buf.String() }
+func (b *cappedBuffer) Bytes() []byte  { return b.buf.Bytes() }
+func (b *cappedBuffer) Len() int       { return b.buf.Len() }
+
 // session is one ExifTool interpreter with the bridge loaded.
 type session struct {
 	inst    *wasmperl.Instance
 	fs      *ioFS
 	tmpDir  string
-	stdout  bytes.Buffer
-	stderr  bytes.Buffer
+	stdout  *cappedBuffer
+	stderr  *cappedBuffer
 	version string
 }
 
-func newSession(ctx context.Context, rt *wasmperl.Runtime, now func() time.Time) (*session, error) {
+func newSession(ctx context.Context, rt *wasmperl.Runtime, now func() time.Time, maxResponse int64) (*session, error) {
 	tmpDir, err := os.MkdirTemp("", "exiftool-go-*")
 	if err != nil {
 		return nil, err
@@ -63,7 +97,12 @@ func newSession(ctx context.Context, rt *wasmperl.Runtime, now func() time.Time)
 		return nil, err
 	}
 
-	s := &session{fs: newIOFS(emptyDir), tmpDir: tmpDir}
+	s := &session{
+		fs:     newIOFS(emptyDir),
+		tmpDir: tmpDir,
+		stdout: &cappedBuffer{limit: maxResponse},
+		stderr: &cappedBuffer{limit: maxResponse},
+	}
 	fsc := wazero.NewFSConfig().
 		WithDirMount(scratchDir, "/tmp").
 		WithReadOnlyDirMount(devDir, "/dev").(sysfs.FSConfig).
@@ -71,8 +110,8 @@ func newSession(ctx context.Context, rt *wasmperl.Runtime, now func() time.Time)
 
 	s.inst, err = rt.Instantiate(ctx, wasmperl.InstanceConfig{
 		FS:     fsc,
-		Stdout: &s.stdout,
-		Stderr: &s.stderr,
+		Stdout: s.stdout,
+		Stderr: s.stderr,
 		Now:    now,
 	})
 	if err != nil {
@@ -113,6 +152,9 @@ func (s *session) eval(ctx context.Context, code string) error {
 	s.stdout.Reset()
 	s.stderr.Reset()
 	err := s.inst.Eval(ctx, code)
+	if s.stdout.exceeded || s.stderr.exceeded {
+		return errResponseTooLarge
+	}
 	var perr *wasmperl.PerlError
 	if errors.As(err, &perr) {
 		if msg := strings.TrimSpace(s.stderr.String()); msg != "" {

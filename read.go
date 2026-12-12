@@ -64,6 +64,15 @@ func (e *Engine) ReadFile(ctx context.Context, path string, opts ReadOptions) (*
 	if err != nil {
 		return nil, hostErr("read "+path, err)
 	}
+	// Stat and extraction both happen under the path lock, so the file
+	// facts and the tags in one Document come from the same generation
+	// of the file (for changes made through this Engine).
+	unlock, err := e.paths.lock(ctx, abs)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	info, err := statRegular(abs)
 	if err != nil {
 		return nil, hostErr("read", err)
@@ -79,10 +88,11 @@ func (e *Engine) ReadFile(ctx context.Context, path string, opts ReadOptions) (*
 	}
 
 	var res readResponse
+	var tags []Tag
 	err = e.run(ctx, func(s *session) error {
 		name := guestName(abs)
 		s.fs.bind("in/"+name, abs, false)
-		return s.call(ctx, map[string]any{
+		if err := s.call(ctx, map[string]any{
 			"op":      "read",
 			"path":    ioMount + "/in/" + name,
 			"tags":    nonNil(opts.Tags),
@@ -91,7 +101,20 @@ func (e *Engine) ReadFile(ctx context.Context, path string, opts ReadOptions) (*
 			"binary":  opts.Binary,
 			"struct":  opts.Struct,
 			"options": apiOpts,
-		}, &res)
+		}, &res); err != nil {
+			return err
+		}
+		// Decode (and validate) while the session is still checked out,
+		// so a malformed response discards it instead of reusing it.
+		tags = make([]Tag, 0, len(res.Tags))
+		for _, t := range res.Tags {
+			v, err := decodeValue(t.Value)
+			if err != nil {
+				return &bridgeError{"invalid tag value: " + err.Error()}
+			}
+			tags = append(tags, Tag{Key: t.Key, Name: t.Name, Group0: t.Group0, Group1: t.Group1, Value: v})
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -99,9 +122,10 @@ func (e *Engine) ReadFile(ctx context.Context, path string, opts ReadOptions) (*
 
 	doc.Errors = res.Errors
 	doc.Warnings = res.Warnings
-	doc.Tags = make([]Tag, 0, len(res.Tags))
-	for _, t := range res.Tags {
-		tag := Tag{Key: t.Key, Name: t.Name, Group0: t.Group0, Group1: t.Group1, Value: decodeValue(t.Value)}
+	doc.Tags = tags
+	for i := range doc.Tags {
+		tag := &doc.Tags[i]
+		t := res.Tags[i]
 		// ExifTool sees the file through the sandbox; report host facts.
 		if t.Group1 == "System" {
 			switch t.Name {
@@ -119,7 +143,6 @@ func (e *Engine) ReadFile(ctx context.Context, path string, opts ReadOptions) (*
 				}
 			}
 		}
-		doc.Tags = append(doc.Tags, tag)
 	}
 	if len(doc.Errors) > 0 {
 		return doc, &Error{Op: "read", Path: abs, Messages: doc.Errors}

@@ -66,7 +66,7 @@ fmt.Println(res.Changed, res.Warnings)
 
 ### Writing
 
-Edits are applied in order: `Set`, `Delete`, `Add` and `Remove` (the last two for list items). Values may be strings, numbers, booleans, `time.Time`, `[]byte` for binary data, slices for lists and maps for structures.
+Edits are queued for a single write: `Set`, `Delete`, `Add` and `Remove` (the last two for list items). How queued edits interact follows ExifTool's semantics (a later `Set` or `Delete` discards earlier queued values for that tag); split dependent changes into separate calls if the intermediate result matters. Values may be strings, numbers, booleans, `time.Time`, `[]byte` or `Binary` for binary data, slices for lists and maps for structures.
 
 - `WriteFile(src, dst)` never modifies `src`. `dst` must not exist unless `Overwrite` is set.
 - `UpdateFile(path)` modifies the file in place, and leaves it untouched if nothing changes.
@@ -81,7 +81,7 @@ v2 is a new API. The v1 package `github.com/yashikota/exiftool-go/pkg/exiftool` 
 ### Engine
 
 - `New` compiles the module once (a few seconds) and starts a session. Set `Config.CacheDir` to keep the compiled module on disk; later processes then start in about a second.
-- An `Engine` is safe for concurrent use. `Config.MaxSessions` sets how many ExifTool interpreters may run in parallel (default 1); each uses tens of MiB. Operations on the same destination path through one Engine are serialized. `Config.MaxMemory` caps each interpreter's memory.
+- An `Engine` is safe for concurrent use. `Config.MaxSessions` sets how many ExifTool interpreters may run in parallel (default 1); each uses tens of MiB. Operations on the same normalized absolute destination path through one Engine are serialized (different spellings, hard links and other processes are not coordinated). `Config.MaxMemory` caps each interpreter's memory, and `Config.MaxResponseBytes` caps one response held on the host side (default 64 MiB).
 - Every operation takes a `context.Context`. Cancellation interrupts ExifTool; the interrupted session is discarded and replaced.
 - `Close` rejects new operations, waits for running ones and releases everything. Later calls return `ErrClosed`.
 - ExifTool sees the host clock (`Config.Now` replaces it, for tests). The sandbox has no time zone database, so local time is UTC.

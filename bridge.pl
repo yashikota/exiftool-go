@@ -153,7 +153,9 @@ sub common_options {
     my $opts = $req->{options} || {};
     # Go validates the options too; this is the last line of defense
     # against options such as Filter, whose values are evaluated as code.
-    for my $name (keys %$opts) {
+    # Sorted, so the result does not depend on hash iteration order when
+    # several options are set at once.
+    for my $name (sort keys %$opts) {
         die "unsupported API option '$name'\n" unless $allowed_options{$name};
         $et->Options($name => in_value($opts->{$name}));
     }

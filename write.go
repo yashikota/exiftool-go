@@ -25,21 +25,15 @@ const (
 	OpRemove EditOp = "remove" // remove items from a list tag
 )
 
-// Edit is one change to a tag in a file.
+// Edit is one change to a tag in a file, queued for a single ExifTool
+// write together with the other edits of the call.
 //
-// The edits of a call are applied in a single write, with the result of
-// applying them in order:
-//
-//	Set(a), Set(b)       -> b
-//	Add(a), Set(b)       -> b
-//	Set(a), Delete       -> (deleted)
-//	Add(a), Remove(a)    -> a is absent
-//	Remove(a), Add(a)    -> a is present
-//
-// Add or Remove after a Set or Delete of the same tag is rejected: use a
-// single Set with the final value instead. Edits are matched by their Tag
-// string, case-insensitively; "Subject" and "XMP:Subject" count as
-// different tags.
+// Interactions between queued edits follow ExifTool's semantics, not a
+// sequential application: a later Set or Delete discards the values
+// queued earlier for that tag, while Add and Remove adjust list values.
+// Overlapping tags ("EXIF:Artist" and "EXIF:all") interact exactly as
+// ExifTool decides. Split dependent changes into separate calls if the
+// intermediate result matters.
 //
 // Tag uses ExifTool's syntax, optionally group-qualified ("XMP-dc:Subject").
 // Tags that describe the file on disk rather than its content (FileName,
@@ -232,7 +226,7 @@ func (e *Engine) write(ctx context.Context, src, dst string, inPlace bool, edits
 	if err := ctx.Err(); err != nil {
 		return WriteResult{}, err
 	}
-	if err := staging.Commit(attrs, inPlace || opts.Overwrite); err != nil {
+	if err := staging.Commit(ctx, attrs, inPlace || opts.Overwrite); err != nil {
 		return WriteResult{}, hostErr("write", err)
 	}
 	return out, nil
@@ -249,26 +243,22 @@ var fileTags = map[string]bool{
 	"mditemusertags": true, "xattrquarantine": true,
 }
 
-// encodeEdits validates the edits and reduces them, per tag, to what
-// applying them in order amounts to: at most one Set or Delete, or one Add
-// and one Remove with disjoint items. ExifTool queues the values of
-// repeated edits instead of applying them one after the other.
+// encodeEdits validates the edits and encodes their values, preserving
+// order. How they interact is ExifTool's business: it queues the changes
+// and applies them in a single write.
 func encodeEdits(edits []Edit) ([]map[string]any, error) {
 	if len(edits) == 0 {
 		return nil, errors.New("exiftool: no edits")
 	}
-	type tagEdits struct {
-		tag      string
-		replace  map[string]any // final Set or Delete, if any
-		add, rem []any
-	}
-	var order []*tagEdits
-	byTag := map[string]*tagEdits{}
+	out := make([]map[string]any, len(edits))
 	for i, ed := range edits {
 		switch ed.Op {
 		case OpSet, OpAdd, OpRemove, OpDelete:
 		default:
 			return nil, fmt.Errorf("exiftool: edit %d: unknown operation %q", i, ed.Op)
+		}
+		if ed.Tag == "" {
+			return nil, fmt.Errorf("exiftool: edit %d: empty tag", i)
 		}
 		name := ed.Tag
 		if i := strings.LastIndexByte(name, ':'); i >= 0 {
@@ -281,69 +271,22 @@ func encodeEdits(edits []Edit) ([]map[string]any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("exiftool: edit %s: %w", ed.Tag, err)
 		}
-
-		key := strings.ToLower(ed.Tag)
-		te := byTag[key]
-		if te == nil {
-			te = &tagEdits{tag: ed.Tag}
-			byTag[key] = te
-			order = append(order, te)
-		}
-		switch ed.Op {
-		case OpSet, OpDelete:
-			te.replace = map[string]any{"op": ed.Op, "tag": ed.Tag, "value": v}
-			te.add, te.rem = nil, nil
-		case OpAdd, OpRemove:
-			if te.replace != nil {
-				return nil, fmt.Errorf("exiftool: edit %d: %s of %s after %s; use a single Set with the final value", i, ed.Op, ed.Tag, te.replace["op"])
-			}
-			items, ok := v.([]any)
-			if !ok {
-				items = []any{v}
-			}
-			for _, item := range items {
-				if ed.Op == OpAdd {
-					// A removal stays queued: ExifTool keeps one copy of an
-					// item that is both removed and added.
-					te.add = append(without(te.add, item), item)
-				} else {
-					te.add = without(te.add, item)
-					te.rem = append(without(te.rem, item), item)
-				}
-			}
-		}
-	}
-
-	var out []map[string]any
-	for _, te := range order {
-		switch {
-		case te.replace != nil:
-			out = append(out, te.replace)
-		default:
-			if len(te.add) > 0 {
-				out = append(out, map[string]any{"op": OpAdd, "tag": te.tag, "value": te.add})
-			}
-			if len(te.rem) > 0 {
-				out = append(out, map[string]any{"op": OpRemove, "tag": te.tag, "value": te.rem})
-			}
-		}
+		out[i] = map[string]any{"op": ed.Op, "tag": ed.Tag, "value": v}
 	}
 	return out, nil
 }
 
-// without returns items without those equal to v.
-func without(items []any, v any) []any {
-	out := items[:0:0]
-	for _, item := range items {
-		if !reflect.DeepEqual(item, v) {
-			out = append(out, item)
-		}
-	}
-	return out
-}
-
 // encodeValue converts a Go value to the bridge's JSON representation.
-func encodeValue(v any) (any, error) {
+// Invalid values (nil pointers, cyclic structures) are rejected rather
+// than panicking or recursing forever.
+func encodeValue(v any) (any, error) { return encodeValueDepth(v, 0) }
+
+const maxEncodeDepth = 512
+
+func encodeValueDepth(v any, depth int) (any, error) {
+	if depth > maxEncodeDepth {
+		return nil, errors.New("value is nested too deeply (cyclic?)")
+	}
 	switch v := v.(type) {
 	case nil:
 		return nil, nil
@@ -355,12 +298,19 @@ func encodeValue(v any) (any, error) {
 		if v.Data == nil && v.Size > 0 {
 			return nil, errors.New("binary data was not loaded; read it with ReadOptions.Binary")
 		}
-		return encodeValue(v.Data)
+		return encodeValueDepth(v.Data, depth+1)
 	case *Binary:
-		return encodeValue(*v)
+		if v == nil {
+			return nil, errors.New("nil *Binary value")
+		}
+		return encodeValueDepth(*v, depth+1)
 	case time.Time:
 		return v.Format("2006:01:02 15:04:05.999999999-07:00"), nil
 	case fmt.Stringer:
+		rv := reflect.ValueOf(v)
+		if rv.Kind() == reflect.Pointer && rv.IsNil() {
+			return nil, fmt.Errorf("nil %T value", v)
+		}
 		return v.String(), nil
 	}
 	rv := reflect.ValueOf(v)
@@ -368,7 +318,7 @@ func encodeValue(v any) (any, error) {
 	case reflect.Slice, reflect.Array:
 		out := make([]any, rv.Len())
 		for i := range out {
-			e, err := encodeValue(rv.Index(i).Interface())
+			e, err := encodeValueDepth(rv.Index(i).Interface(), depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -381,7 +331,7 @@ func encodeValue(v any) (any, error) {
 		}
 		fields := make(map[string]any, rv.Len())
 		for it := rv.MapRange(); it.Next(); {
-			e, err := encodeValue(it.Value().Interface())
+			e, err := encodeValueDepth(it.Value().Interface(), depth+1)
 			if err != nil {
 				return nil, err
 			}

@@ -39,6 +39,10 @@ type Config struct {
 	// WebAssembly maximum of 4 GiB.
 	MaxMemory int64
 
+	// MaxResponseBytes limits one bridge response held on the host side.
+	// Zero means 64 MiB.
+	MaxResponseBytes int64
+
 	// CacheDir, if set, stores the compiled module on disk so that later
 	// processes start in about a second instead of several.
 	CacheDir string
@@ -56,8 +60,11 @@ var ErrClosed = errors.New("exiftool: engine is closed")
 //
 // Operations on the same destination path through one Engine are
 // serialized, so concurrent UpdateFile calls on a file do not lose each
-// other's changes. Changes made by other Engines or processes, or through
-// other paths to the same file (hard links), are not coordinated.
+// other's changes. The lock is keyed by the normalized absolute path
+// string: different spellings of one file (case differences on
+// case-insensitive filesystems, hard links, symbolic links that do not
+// exist yet) and changes by other Engines or processes are not
+// coordinated.
 type Engine struct {
 	cfg     Config
 	rt      *wasmperl.Runtime
@@ -67,7 +74,6 @@ type Engine struct {
 	// including committing files, so that Close can wait for them.
 	mu        sync.Mutex
 	closed    bool
-	done      chan struct{}
 	ops       sync.WaitGroup
 	paths     pathLocks
 	closeOnce sync.Once
@@ -88,8 +94,11 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = 1
 	}
-	if cfg.MaxMemory < 0 {
-		return nil, errors.New("exiftool: negative MaxMemory")
+	if cfg.MaxMemory < 0 || cfg.MaxResponseBytes < 0 {
+		return nil, errors.New("exiftool: negative memory limit")
+	}
+	if cfg.MaxResponseBytes == 0 {
+		cfg.MaxResponseBytes = 64 << 20
 	}
 	rt, err := wasmperl.NewRuntime(ctx, wasmperl.RuntimeConfig{CacheDir: cfg.CacheDir, MaxMemory: cfg.MaxMemory})
 	if err != nil {
@@ -99,9 +108,8 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 		cfg:   cfg,
 		rt:    rt,
 		slots: make(chan struct{}, cfg.MaxSessions),
-		done:  make(chan struct{}),
 	}
-	s, err := newSession(ctx, rt, cfg.Now)
+	s, err := newSession(ctx, rt, cfg.Now, cfg.MaxResponseBytes)
 	if err != nil {
 		rt.Close(context.Background())
 		return nil, fmt.Errorf("exiftool: start session: %w", err)
@@ -114,16 +122,15 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 // Version returns the version of the bundled ExifTool, e.g. "13.59".
 func (e *Engine) Version() string { return e.version }
 
-// Close stops accepting new operations, waits for running ones to finish,
-// including writing their files, and releases all resources. Cancel the
-// contexts of running operations to make Close return sooner. Close may be
-// called any number of times, concurrently; every call returns once the
-// engine is fully closed, with the same result.
+// Close stops accepting new operations, waits for accepted ones to
+// finish, including writing their files, and releases all resources.
+// Cancel the contexts of running operations to make Close return sooner.
+// Close may be called any number of times, concurrently; every call
+// returns once the engine is fully closed, with the same result.
 func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
 		e.mu.Lock()
 		e.closed = true
-		close(e.done)
 		e.mu.Unlock()
 
 		e.ops.Wait()
@@ -151,14 +158,15 @@ func (e *Engine) begin() (end func(), err error) {
 	return e.ops.Done, nil
 }
 
-// acquire waits for a free session. The caller must call release.
+// acquire waits for a free session. The caller must call release. An
+// operation that was accepted (begin succeeded) always runs to
+// completion unless its context is cancelled, even if Close is called
+// meanwhile; Close simply waits for it.
 func (e *Engine) acquire(ctx context.Context) (*session, error) {
 	select {
 	case e.slots <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-e.done:
-		return nil, ErrClosed
 	}
 
 	e.mu.Lock()
@@ -172,7 +180,7 @@ func (e *Engine) acquire(ctx context.Context) (*session, error) {
 		return s, nil
 	}
 
-	s, err := newSession(ctx, e.rt, e.cfg.Now)
+	s, err := newSession(ctx, e.rt, e.cfg.Now, e.cfg.MaxResponseBytes)
 	if err != nil {
 		<-e.slots
 		return nil, err

@@ -2,8 +2,10 @@ package exiftool
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -69,6 +71,27 @@ type Binary struct {
 
 // String formats the value for display. Lists are joined with ", ".
 func (t Tag) String() string { return formatValue(t.Value) }
+
+// Bytes returns the binary data of a Binary value, or false if the value
+// is not binary or its data was not loaded.
+func (t Tag) Bytes() ([]byte, bool) {
+	if b, ok := t.Value.(Binary); ok && b.Data != nil {
+		return b.Data, true
+	}
+	return nil, false
+}
+
+// Int64 parses the value (or the first list item) as an integer.
+func (t Tag) Int64() (int64, bool) {
+	n, err := strconv.ParseInt(strings.TrimSpace(t.String()), 10, 64)
+	return n, err == nil
+}
+
+// Float64 parses the value (or the first list item) as a float.
+func (t Tag) Float64() (float64, bool) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(t.String()), 64)
+	return f, err == nil
+}
 
 // Strings returns the value as a list of strings. A single value becomes a
 // one-element list.
@@ -145,37 +168,72 @@ func (d *Document) All(query string) []Tag {
 	return out
 }
 
-// decodeValue converts the bridge's wire format into Tag.Value types.
-func decodeValue(v any) any {
+// decodeValue converts the bridge's wire format into Tag.Value types,
+// rejecting anything that does not match the protocol: the bridge is
+// fixed, so a malformed response is a bug, not data.
+func decodeValue(v any) (any, error) {
 	switch v := v.(type) {
+	case string:
+		return v, nil
 	case []any:
 		for i := range v {
-			v[i] = decodeValue(v[i])
+			e, err := decodeValue(v[i])
+			if err != nil {
+				return nil, err
+			}
+			v[i] = e
 		}
-		return v
+		return v, nil
 	case map[string]any:
 		switch v["t"] {
 		case "binary":
-			var out Binary
-			if n, ok := v["size"].(float64); ok {
-				out.Size = int64(n)
-			}
-			if h, ok := v["hex"].(string); ok {
-				out.Data, _ = hex.DecodeString(h)
-				if out.Data == nil {
-					out.Data = []byte{}
+			for k := range v {
+				if k != "t" && k != "size" && k != "hex" {
+					return nil, fmt.Errorf("binary node with unexpected field %q", k)
 				}
 			}
-			return out
-		case "struct":
-			fields, _ := v["v"].(map[string]any)
-			for k := range fields {
-				fields[k] = decodeValue(fields[k])
+			size, ok := v["size"].(float64)
+			if !ok || size < 0 || size != float64(int64(size)) {
+				return nil, fmt.Errorf("binary node with invalid size %v", v["size"])
 			}
-			return fields
+			out := Binary{Size: int64(size)}
+			if h, present := v["hex"]; present {
+				s, ok := h.(string)
+				if !ok {
+					return nil, errors.New("binary node with non-string hex")
+				}
+				data, err := hex.DecodeString(s)
+				if err != nil {
+					return nil, fmt.Errorf("binary node: %w", err)
+				}
+				if int64(len(data)) != out.Size {
+					return nil, fmt.Errorf("binary node size %d, but %d bytes of data", out.Size, len(data))
+				}
+				out.Data = data
+			}
+			return out, nil
+		case "struct":
+			for k := range v {
+				if k != "t" && k != "v" {
+					return nil, fmt.Errorf("struct node with unexpected field %q", k)
+				}
+			}
+			fields, ok := v["v"].(map[string]any)
+			if !ok {
+				return nil, errors.New("struct node without an object value")
+			}
+			for k := range fields {
+				e, err := decodeValue(fields[k])
+				if err != nil {
+					return nil, err
+				}
+				fields[k] = e
+			}
+			return fields, nil
+		default:
+			return nil, fmt.Errorf("unknown value node type %v", v["t"])
 		}
-		return nil
 	default:
-		return v
+		return nil, fmt.Errorf("unexpected value type %T", v)
 	}
 }
