@@ -402,6 +402,24 @@ func TestWritePermissionsAndModTime(t *testing.T) {
 	}
 }
 
+// UpdateFile replaces the file with a new one, so other hard links keep
+// the old content.
+func TestUpdateFileBreaksHardLink(t *testing.T) {
+	jpg := copyTestdata(t, "test.jpg", "orig.jpg")
+	link := filepath.Join(filepath.Dir(jpg), "link.jpg")
+	if err := os.Link(jpg, link); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	before, _ := os.ReadFile(link)
+	update(t, jpg, Set("Artist", "new"))
+	if after, _ := os.ReadFile(link); !bytes.Equal(before, after) {
+		t.Error("hard link changed with the updated file")
+	}
+	if got := get(t, read(t, jpg, ReadOptions{}), "Artist").String(); got != "new" {
+		t.Errorf("Artist = %q", got)
+	}
+}
+
 func TestBinaryWrite(t *testing.T) {
 	jpg := copyTestdata(t, "test.jpg", "bin.jpg")
 	thumb := get(t, read(t, jpg, ReadOptions{Tags: []string{"ThumbnailImage"}, Binary: true}), "ThumbnailImage").Value.(Binary)
@@ -499,7 +517,7 @@ func TestAPIOptions(t *testing.T) {
 		t.Errorf("FileSize with ByteUnit = %q", got)
 	}
 
-	for _, name := range []string{"Filter", "filterw", "Verbose", "HtmlDump", "TextOut", "Charset", "ListJoin", "NoSuchOption"} {
+	for _, name := range []string{"Filter", "filterw", "Verbose", "HtmlDump", "TextOut", "Charset", "ListJoin", "PrintConv", "Duplicates", "Binary", "Exclude", "NoSuchOption"} {
 		opts := map[string]any{name: `$ExifToolGo::pwned = 1`}
 		if _, err := testEngine.ReadFile(context.Background(), jpg, ReadOptions{APIOptions: opts}); !errors.Is(err, ErrUnsupportedOption) {
 			t.Errorf("read with %s: err = %v", name, err)
