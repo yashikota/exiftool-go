@@ -14,13 +14,36 @@ permissions:
   contents: write
 
 jobs:
+  # Only a commit that passes the full test matrix is released.
+  test:
+    uses: ./.github/workflows/ci.yaml
+
   release:
+    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          # Release exactly the commit that was tested.
+          ref: ${{ github.sha }}
           fetch-depth: 0
+
+      # Go requires major versions >= 2 to be in the module path, so a tag
+      # whose major version disagrees with go.mod would break `go get`.
+      - name: Check version against module path
+        env:
+          VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+        run: |
+          module=$(sed -n 's/^module[[:space:]]*//p' go.mod | tr -d '\r')
+          major=$(echo "$VERSION" | sed -E 's/^v([0-9]+).*/\1/')
+          suffix=$(echo "$module" | sed -nE 's#.*/v([0-9]+)$#\1#p')
+          want=${suffix:-1}
+          [ "$major" = 0 ] && [ -z "$suffix" ] && want=0
+          if [ "$major" != "$want" ]; then
+            echo "::error::$VERSION does not match module path $module (expected v$want.x)"
+            exit 1
+          fi
 
       # A tag pushed with GITHUB_TOKEN does not trigger other workflows, so a
       # manual release creates the tag here and continues in the same job.
@@ -33,13 +56,18 @@ jobs:
             echo "::error::version must look like v1.2.3, got '$VERSION'"
             exit 1
           fi
+          # Re-running a failed release reuses its tag if it points here.
           if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
-            echo "::error::tag $VERSION already exists"
-            exit 1
+            if [ "$(git rev-list -n 1 "$VERSION")" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $VERSION already exists on another commit"
+              exit 1
+            fi
+            git checkout -q "$VERSION"
+            exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$VERSION" -m "$VERSION"
+          git tag -a "$VERSION" -m "$VERSION" "$GITHUB_SHA"
           git push origin "$VERSION"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -47,9 +75,9 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # Release binaries embed the committed pkg/exiftool/wasm/exiftool.wasm,
-      # the same file that CI tested and that Go module users get. Rebuild it
-      # with the "Build WASM" workflow and commit it when it needs to change.
+      # Release binaries embed the committed internal/wasmperl/assets, the
+      # same files that CI tested and that Go module users get. Rebuild them
+      # with the "Build WASM" workflow and commit them when they need to change.
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:

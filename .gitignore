@@ -35,3 +35,5 @@ dev/
 
 # Claude Code
 .claude/
+
+dist/

@@ -1,0 +1,24 @@
+version: 2
+
+builds:
+  - main: ./cmd/exiftool-go
+    binary: exiftool-go
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    flags:
+      - -trimpath
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+
+release:
+  # Re-running a failed release replaces assets it already uploaded.
+  replace_existing_artifacts: true
+
+checksum:
+  name_template: checksums.txt

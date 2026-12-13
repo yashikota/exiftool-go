@@ -1,0 +1,75 @@
+From: exiftool-go maintainers
+Subject: Enable Storable and keep the Charset/Lang data
+
+Storable is required by Encode, which ExifTool's character set
+conversions use. Without it Encode fails to load, Decode returns
+nothing, legacy-encoded text (MacRoman and similar) comes back empty
+and FlashPix stream names are not recognized. Without the
+Image/ExifTool/Charset modules those conversions cannot run at all.
+
+POSIX is intentionally not enabled here: its XS does not build in
+WASI. exiftool-go ships a small pure-Perl POSIX instead, providing
+the strftime and tzset that ExifTool calls.
+
+diff --git a/pipeline/build-wasm.sh b/pipeline/build-wasm.sh
+index fcb7a6b..fb29221 100644
+--- a/pipeline/build-wasm.sh
++++ b/pipeline/build-wasm.sh
+@@ -105,6 +105,7 @@ wasic \
+     lib/auto/Opcode/Opcode.a \
+     lib/auto/Time/HiRes/HiRes.a \
+     lib/auto/mro/mro.a \
++    lib/auto/Storable/Storable.a \
+     $(cat ext.libs) \
+     -lz -lbz2 \
+     -lm -lwasi-emulated-signal -lwasi-emulated-getpid \
+diff --git a/pipeline/hints-wasi.sh b/pipeline/hints-wasi.sh
+index c9d4e7e..7f2c48a 100644
+--- a/pipeline/hints-wasi.sh
++++ b/pipeline/hints-wasi.sh
+@@ -201,10 +201,10 @@ d_ftello64='undef'
+ d_readdir64_r='undef'
+ 
+ # Disabled extensions
+-noextensions='Socket POSIX Devel/Peek Sys/Syslog B threads threads/shared IPC/SysV SDBM_File Storable File/DosGlob'
++noextensions='Socket POSIX Devel/Peek Sys/Syslog B threads threads/shared IPC/SysV SDBM_File File/DosGlob'
+ 
+ # Static extensions to build
+-static_ext='mro Time/HiRes File/Glob Sys/Hostname PerlIO/via PerlIO/mmap PerlIO/encoding attributes Unicode/Normalize Unicode/Collate re Digest/MD5 Digest/SHA Math/BigInt/FastCalc Data/Dumper I18N/Langinfo Time/Piece IO Hash/Util/FieldHash Hash/Util Filter/Util/Call Encode/Unicode Encode Encode/JP Encode/KR Encode/EBCDIC Encode/CN Encode/Symbol Encode/Byte Encode/TW Compress/Raw/Zlib Compress/Raw/Bzip2 MIME/Base64 Cwd List/Util Fcntl Opcode'
++static_ext='mro Time/HiRes File/Glob Sys/Hostname PerlIO/via PerlIO/mmap PerlIO/encoding attributes Unicode/Normalize Unicode/Collate re Digest/MD5 Digest/SHA Math/BigInt/FastCalc Data/Dumper I18N/Langinfo Time/Piece IO Hash/Util/FieldHash Hash/Util Filter/Util/Call Encode/Unicode Encode Encode/JP Encode/KR Encode/EBCDIC Encode/CN Encode/Symbol Encode/Byte Encode/TW Compress/Raw/Zlib Compress/Raw/Bzip2 MIME/Base64 Cwd List/Util Fcntl Opcode Storable'
+ 
+ # Compiler/linker flags
+ ccflags='-DBIG_TIME -DNO_MATHOMS -Wno-int-conversion -Wno-implicit-function-declaration -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID -D_GNU_SOURCE -D_POSIX_C_SOURCE -Wno-null-pointer-arithmetic -D_WASI_EMULATED_SIGNAL -include __WASI_SDK_PATH__/share/wasi-sysroot/include/wasm32-wasi/fcntl.h -I__STUBS_DIR__'
+diff --git a/stubs/zeroperl.c b/stubs/zeroperl.c
+index 1bf269d..4fb60cf 100644
+--- a/stubs/zeroperl.c
++++ b/stubs/zeroperl.c
+@@ -2243,6 +2243,7 @@ EXTERN_C void boot_Fcntl(pTHX_ CV *cv);
+ EXTERN_C void boot_Opcode(pTHX_ CV *cv);
+ EXTERN_C void boot_Time__HiRes(pTHX_ CV* cv);
+ EXTERN_C void boot_mro(pTHX_ CV *cv);
++EXTERN_C void boot_Storable(pTHX_ CV *cv);
+ 
+ static void xs_init(pTHX) {
+   static const char file[] = __FILE__;
+@@ -2287,4 +2288,5 @@ static void xs_init(pTHX) {
+   newXS("Opcode::bootstrap", boot_Opcode, file);
+   newXS("Time::HiRes::bootstrap", boot_Time__HiRes, file);
+   newXS("mro::bootstrap", boot_mro, file);
++  newXS("Storable::bootstrap", boot_Storable, file);
+ }
+\ No newline at end of file
+diff --git a/tools/delete.txt b/tools/delete.txt
+index 7e1e4a3..4a2cc13 100644
+--- a/tools/delete.txt
++++ b/tools/delete.txt
+@@ -1264,6 +1264,4 @@ lib/{VERSION}/unicore/version
+ lib/{VERSION}/wasm32-wasi/File/RandomAccess.pod
+ lib/{VERSION}/wasm32-wasi/Image/ExifTool.pod
+ lib/{VERSION}/wasm32-wasi/Image/ExifTool/TagNames.pod
+-lib/{VERSION}/wasm32-wasi/Image/ExifTool/MIEUnits.pod
+-lib/{VERSION}/wasm32-wasi/Image/ExifTool/Lang
+-lib/{VERSION}/wasm32-wasi/Image/ExifTool/Charset
+\ No newline at end of file
++lib/{VERSION}/wasm32-wasi/Image/ExifTool/MIEUnits.pod
+\ No newline at end of file
