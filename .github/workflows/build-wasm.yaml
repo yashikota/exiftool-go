@@ -1,42 +1,53 @@
-name: Build WASM
+name: Verify and stage the ExifTool 13.69 asset
 
 on:
   workflow_dispatch:
-    inputs:
-      perl_version:
-        description: "Perl version"
-        default: "5.42.0"
-      exiftool_version:
-        description: "ExifTool version"
-        default: "13.59"
+
+permissions: {}
 
 jobs:
-  build:
+  stage-asset:
+    if: github.repository == 'yashikota/exiftool-go' && github.ref == 'refs/heads/ci/exiftool-13.69-49729947575'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Build exiftool.wasm
+      - name: Verify the official archive and store only the reviewed binary (no ref updates)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          docker build \
-            --build-arg PERL_VERSION=${{ inputs.perl_version }} \
-            --build-arg EXIFTOOL_VERSION=${{ inputs.exiftool_version }} \
-            -t exiftool-wasm-builder \
-            ./build
+          python3 - <<'PY'
+          import base64, hashlib, io, json, subprocess, zipfile
+          repo = '/repos/yashikota/exiftool-go'
+          def api(path, data=None):
+              args = ['gh', 'api', repo + path]
+              if data is not None:
+                  args.extend(['--method', 'POST', '--input', '-'])
+              return subprocess.run(args, input=data, stdout=subprocess.PIPE, check=True).stdout
 
-      - name: Extract artifact
-        run: |
-          mkdir -p output
-          docker run --rm -v "$(pwd)/output:/output" exiftool-wasm-builder
+          def check(cond, msg):
+              if not cond:
+                  raise SystemExit(msg)
 
-      # Commit all three files to internal/wasmperl/assets together; the tests
-      # check that they belong to the same build.
-      - name: Upload assets
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wasmperl-assets
-          path: |
-            output/exiftool.wasm
-            output/exiftool_cli.pl
-            output/manifest.json
+          metadata = json.loads(api('/actions/artifacts/16967947232'))
+          check(metadata['name'] == 'wasmperl-assets' and not metadata['expired'], 'wrong artifact')
+          run = metadata['workflow_run']
+          check(run['id'] == 49729947575 and run['head_sha'] == 'a0782fca1b398d5139758404a8089bc6b55ff800', 'wrong build')
+          archive = api('/actions/artifacts/16967947232/zip')
+          check(hashlib.sha256(archive).hexdigest() == '86d94a06fbafbb958438b43411fd0e3fbb4e8dd4a51792b97158c60d6cf86cf4', 'wrong archive')
+          with zipfile.ZipFile(io.BytesIO(archive)) as z:
+              check(sorted(z.namelist()) == ['exiftool.wasm', 'exiftool_cli.pl', 'manifest.json'], 'wrong files')
+              check(z.getinfo('exiftool.wasm').file_size == 30653876, 'wrong size')
+              wasm = z.read('exiftool.wasm')
+              manifest = json.loads(z.read('manifest.json'))
+          check(manifest['exiftool_version'] == '13.69' and manifest['perl_version'] == '5.42.0', 'wrong versions')
+          check(manifest['wasm_sha256'] == hashlib.sha256(wasm).hexdigest() == '360903b65e6c14df7f833769b692af86ee9b896a02e0e812550f31995e9a6055', 'wrong binary')
+          oid = hashlib.sha1(b'blob %d\0' % len(wasm) + wasm).hexdigest()
+          check(oid == 'c4fbfa4cb7b173a059e705074d89b23c4a9409ba', 'wrong local Git OID')
+          data = json.dumps({'content': base64.b64encode(wasm).decode('ascii'), 'encoding': 'base64'}).encode()
+          blob = json.loads(api('/git/blobs', data))
+          check(blob['sha'] == oid, 'wrong GitHub blob OID')
+          print('Verified ExifTool 13.69 WASM blob:', oid)
+          PY
