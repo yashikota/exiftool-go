@@ -10,7 +10,9 @@ ExifTool と Perl を [zeroperl](https://github.com/6over3/zeroperl) で WebAsse
 
 - Pure Go。Go が動く環境ならクロスコンパイル可能
 - WebAssembly モジュールを埋め込んだ単一バイナリ
-- 同梱バージョンは [`internal/wasmperl/assets/manifest.json`](internal/wasmperl/assets/manifest.json) に記録（現在 ExifTool 13.59、Perl 5.42.0）
+- 同梱バージョンは [`internal/wasmperl/assets/manifest.json`](internal/wasmperl/assets/manifest.json) に記録（現在 ExifTool 13.69、Perl 5.42.0）
+
+同梱の ExifTool を更新するには、Go モジュールを更新してアプリを再ビルドするか、CLI バイナリを差し替えてください。OS 側の ExifTool を更新しても変わりません。実行中のバージョンは `eng.Version()` または `exiftool-go -ver` で確認できます。
 
 ## ライブラリ
 

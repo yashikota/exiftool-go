@@ -8,7 +8,7 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUTPUT_DIR="$PROJECT_DIR/internal/wasmperl/assets"
 
 PERL_VERSION="${PERL_VERSION:-5.42.0}"
-EXIFTOOL_VERSION="${EXIFTOOL_VERSION:-13.59}"
+EXIFTOOL_VERSION="${EXIFTOOL_VERSION:-13.69}"
 
 echo "Building exiftool.wasm..."
 echo "  Perl version:    $PERL_VERSION"

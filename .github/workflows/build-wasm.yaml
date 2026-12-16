@@ -8,7 +8,7 @@ on:
         default: "5.42.0"
       exiftool_version:
         description: "ExifTool version"
-        default: "13.59"
+        default: "13.69"
 
 jobs:
   build:
