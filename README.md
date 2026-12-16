@@ -10,7 +10,9 @@ ExifTool and Perl are compiled to WebAssembly with [zeroperl](https://github.com
 
 - Pure Go, cross-compiles anywhere Go does
 - Single binary: the module is embedded
-- Bundled versions are recorded in [`internal/wasmperl/assets/manifest.json`](internal/wasmperl/assets/manifest.json) (currently ExifTool 13.59, Perl 5.42.0)
+- Bundled versions are recorded in [`internal/wasmperl/assets/manifest.json`](internal/wasmperl/assets/manifest.json) (currently ExifTool 13.69, Perl 5.42.0)
+
+To update the embedded ExifTool, upgrade the Go module and rebuild your application, or replace the CLI binary. Updating a system installation of ExifTool has no effect. Check the running version with `eng.Version()` or `exiftool-go -ver`.
 
 ## Library
 

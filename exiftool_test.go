@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/yashikota/exiftool-go/v2/internal/wasmperl"
 )
 
 var (
@@ -79,8 +81,8 @@ func update(t *testing.T, path string, edits ...Edit) WriteResult {
 }
 
 func TestVersionMatchesManifest(t *testing.T) {
-	if v := testEngine.Version(); v == "" || !strings.HasPrefix(v, "13.") {
-		t.Errorf("Version = %q", v)
+	if got, want := testEngine.Version(), wasmperl.BuildManifest().ExifToolVersion; got == "" || got != want {
+		t.Errorf("Version = %q, manifest says %q", got, want)
 	}
 }
 

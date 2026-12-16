@@ -119,7 +119,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	return e, nil
 }
 
-// Version returns the version of the bundled ExifTool, e.g. "13.59".
+// Version returns the version of the bundled ExifTool, e.g. "13.69".
 func (e *Engine) Version() string { return e.version }
 
 // Close stops accepting new operations, waits for accepted ones to
