@@ -54,6 +54,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # Windows runners have a slow network-attached OS disk at C: and a fast
+      # local disk at D:, where the workspace and RUNNER_TEMP already are.
+      # Go's build and module caches and the temporary files of the tests
+      # default to C:, so they move to D: (before setup-go, whose cache
+      # follows GOCACHE and GOMODCACHE).
+      - name: Keep Go caches and temporary files on the D drive
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          root=$(cygpath -w "$RUNNER_TEMP")
+          mkdir -p "$RUNNER_TEMP/go-build" "$RUNNER_TEMP/go-mod" "$RUNNER_TEMP/tmp"
+          {
+            echo "GOCACHE=$root\\go-build"
+            echo "GOMODCACHE=$root\\go-mod"
+            echo "TMP=$root\\tmp"
+            echo "TEMP=$root\\tmp"
+          } >> "$GITHUB_ENV"
+
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
