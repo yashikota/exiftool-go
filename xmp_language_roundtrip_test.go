@@ -95,8 +95,8 @@ func checkXMPLanguages(t *testing.T, data []byte, wantRights, wantTitle map[stri
 	var packet struct {
 		RDF struct {
 			Descriptions []struct {
-				Rights xmpLanguageAlt `xml:"http://purl.org/dc/elements/1.1/ rights"`
-				Title  xmpLanguageAlt `xml:"http://purl.org/dc/elements/1.1/ title"`
+				Rights  xmpLanguageAlt `xml:"http://purl.org/dc/elements/1.1/ rights"`
+				Title   xmpLanguageAlt `xml:"http://purl.org/dc/elements/1.1/ title"`
 				Subject struct {
 					Bag struct {
 						Items []string `xml:"http://www.w3.org/1999/02/22-rdf-syntax-ns# li"`
