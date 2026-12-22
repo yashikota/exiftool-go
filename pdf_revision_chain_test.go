@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,9 +13,11 @@ import (
 
 var pdfFixtureEnd = regexp.MustCompile("startxref[[:space:]]+([0-9]+)[[:space:]]+%%EOF[[:space:]]*$")
 
-// pdfFixturePage follows the active classic xref chain of the single-page
-// upstream PDF2 fixture. It is not a general PDF reader or a rendering test.
-func pdfFixturePage(data []byte) ([]byte, error) {
+// pdfFixtureStreams follows the pinned single-page fixtures' active classic xref.
+// With image enabled it additionally resolves /Im0 from the page resources.
+// This is not a general PDF reader or a rendering test.
+func pdfFixtureStreams(data []byte, image bool) ([2][]byte, error) {
+	var out [2][]byte
 	type ref struct{ id, gen int }
 	type entry struct {
 		offset, gen int
@@ -22,11 +25,11 @@ func pdfFixturePage(data []byte) ([]byte, error) {
 	}
 	first := pdfFixtureEnd.FindSubmatch(data)
 	if first == nil {
-		return nil, fmt.Errorf("missing final startxref")
+		return out, fmt.Errorf("missing final startxref")
 	}
 	offset, err := strconv.Atoi(string(first[1]))
 	if err != nil || offset <= 0 {
-		return nil, fmt.Errorf("invalid final startxref")
+		return out, fmt.Errorf("invalid final startxref")
 	}
 	link := func(dict, key string) (ref, bool) {
 		pat := "/" + key + "[[:space:]]+(?:\\[[[:space:]]*)?([0-9]+)[[:space:]]+([0-9]+)[[:space:]]+R\\b"
@@ -42,36 +45,36 @@ func pdfFixturePage(data []byte) ([]byte, error) {
 	var root ref
 	for offset > 0 {
 		if offset >= len(data) || !bytes.HasPrefix(data[offset:], []byte("xref")) {
-			return nil, fmt.Errorf("xref not at %d", offset)
+			return out, fmt.Errorf("xref not at %d", offset)
 		}
 		x := string(data[offset+4:])
 		if len(x) == 0 || !strings.ContainsAny(x[:1], "\r\n \t") {
-			return nil, fmt.Errorf("wrong xref token at %d", offset)
+			return out, fmt.Errorf("wrong xref token at %d", offset)
 		}
 		records, tail, ok := strings.Cut(x, "trailer")
 		if !ok {
-			return nil, fmt.Errorf("xref at %d has no trailer", offset)
+			return out, fmt.Errorf("xref at %d has no trailer", offset)
 		}
 		dict, _, ok := strings.Cut(tail, "startxref")
 		if !ok {
-			return nil, fmt.Errorf("unterminated trailer at %d", offset)
+			return out, fmt.Errorf("unterminated trailer at %d", offset)
 		}
 		for fields := strings.Fields(records); len(fields) != 0; {
 			if len(fields) < 2 {
-				return nil, fmt.Errorf("incomplete xref range")
+				return out, fmt.Errorf("incomplete xref range")
 			}
 			id, idErr := strconv.Atoi(fields[0])
 			count, countErr := strconv.Atoi(fields[1])
 			fields = fields[2:]
 			if idErr != nil || countErr != nil || id < 0 || id > 1024 || count < 1 || count > 1024-id || count > len(fields)/3 {
-				return nil, fmt.Errorf("invalid xref range")
+				return out, fmt.Errorf("invalid xref range")
 			}
 			for i := 0; i < count; i++ {
 				at, atErr := strconv.Atoi(fields[3*i])
 				gen, genErr := strconv.Atoi(fields[3*i+1])
 				state := fields[3*i+2]
 				if atErr != nil || genErr != nil || at < 0 || gen < 0 || (state != "n" && state != "f") {
-					return nil, fmt.Errorf("invalid xref entry")
+					return out, fmt.Errorf("invalid xref entry")
 				}
 				if _, seen := table[id+i]; !seen {
 					table[id+i] = entry{at, gen, state == "n"}
@@ -88,7 +91,7 @@ func pdfFixturePage(data []byte) ([]byte, error) {
 		}
 		older, err := strconv.Atoi(prev[1])
 		if err != nil || older <= 0 || older >= offset {
-			return nil, fmt.Errorf("invalid previous xref at %d", offset)
+			return out, fmt.Errorf("invalid previous xref at %d", offset)
 		}
 		offset = older
 	}
@@ -110,39 +113,77 @@ func pdfFixturePage(data []byte) ([]byte, error) {
 		return body, nil
 	}
 	active := root
-	for _, key := range []string{"Pages", "Kids", "Contents"} {
+	for _, key := range []string{"Pages", "Kids"} {
 		body, err := object(active)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		next, ok := link(body, key)
 		if !ok {
-			return nil, fmt.Errorf("missing page-chain reference %s", key)
+			return out, fmt.Errorf("missing page-chain reference %s", key)
 		}
 		active = next
 	}
-	stream, err := object(active)
+	page, err := object(active)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
-	dict, body, ok := strings.Cut(stream, "stream")
-	sizeRef, valid := link(dict, "Length")
-	if !ok || !valid {
-		return nil, fmt.Errorf("missing page stream or indirect length")
+	content, ok := link(page, "Contents")
+	if !ok {
+		return out, fmt.Errorf("missing page Contents reference")
 	}
-	rawSize, err := object(sizeRef)
-	if err != nil {
-		return nil, err
+	readStream := func(r ref, jpeg bool) ([]byte, error) {
+		stream, err := object(r)
+		if err != nil {
+			return nil, err
+		}
+		dict, body, ok := strings.Cut(stream, "stream")
+		sizeRef, valid := link(dict, "Length")
+		if !ok || !valid {
+			return nil, fmt.Errorf("missing stream or indirect length")
+		}
+		if jpeg && !regexp.MustCompile(`/Filter\s+/DCTDecode\b`).MatchString(dict) {
+			return nil, fmt.Errorf("expected a JPEG image stream")
+		}
+		rawSize, err := object(sizeRef)
+		if err != nil {
+			return nil, err
+		}
+		size, err := strconv.Atoi(strings.TrimSpace(rawSize))
+		switch {
+		case strings.HasPrefix(body, "\r\n"):
+			body = body[2:]
+		case strings.HasPrefix(body, "\n"), strings.HasPrefix(body, "\r"):
+			body = body[1:]
+		default:
+			return nil, fmt.Errorf("missing stream line ending")
+		}
+		if err != nil || size < 1 || size > len(body) || strings.TrimSpace(body[size:]) != "endstream" {
+			return nil, fmt.Errorf("invalid stream length")
+		}
+		return []byte(body[:size]), nil
 	}
-	size, err := strconv.Atoi(strings.TrimSpace(rawSize))
-	body = strings.TrimPrefix(body, "\r")
-	if err != nil || size < 1 || !strings.HasPrefix(body, "\n") || size > len(body)-1 {
-		return nil, fmt.Errorf("invalid page stream length")
+	out[0], err = readStream(content, false)
+	if err != nil || !image {
+		return out, err
 	}
-	if strings.TrimSpace(body[1+size:]) != "endstream" {
-		return nil, fmt.Errorf("page stream length misses endstream")
+	// Match the inline Resources/XObject dictionary, not the duplicate
+	// /Im0 inside Photoshop's /PieceInfo later in this fixture.
+	res := regexp.MustCompile(`/Resources\s*<<\s*/XObject\s*<<\s*([^>]+)>>`).FindStringSubmatch(page)
+	if res == nil {
+		return out, fmt.Errorf("missing inline page XObject resources")
 	}
-	return []byte(body[1 : 1+size]), nil
+	picture, ok := link(res[1], "Im0")
+	if !ok {
+		return out, fmt.Errorf("missing active /Im0 resource")
+	}
+	out[1], err = readStream(picture, true)
+	return out, err
+}
+
+func pdfFixturePage(data []byte) ([]byte, error) {
+	streams, err := pdfFixtureStreams(data, false)
+	return streams[0], err
 }
 
 func TestUpstreamPDFConsecutiveMetadataRevisions(t *testing.T) {
@@ -213,4 +254,88 @@ func TestUpstreamPDFConsecutiveMetadataRevisions(t *testing.T) {
 	if !bytes.Equal(fixtureBytes(t, rolled), input) || !bytes.Equal(fixtureBytes(t, src), input) {
 		t.Fatal("rollback or original input differs from the original PDF bytes")
 	}
+}
+
+func TestUpstreamPDFKeywordRevisionsPreserveEmbeddedJPEG(t *testing.T) {
+	// ExifTool 13.69 t/PDF.t cases 5–13; seed the two Creator fields
+	// from case 4 without its unrelated date shift.
+	const (
+		infoCreator = "PDF:Creator"
+		xmpCreator  = "XMP-dc:Creator"
+		author      = "XMP-pdf:Author"
+		keywords    = "PDF:Keywords"
+		apple       = "PDF:AppleKeywords"
+	)
+	src := filepath.Join("testdata", "corpus", "PDF.pdf")
+	input := fixtureBytes(t, src)
+	original, err := pdfFixtureStreams(input, true)
+	if err != nil || len(original[0]) != 32 || len(original[1]) != 501 ||
+		!bytes.HasPrefix(original[1], []byte{0xff, 0xd8}) {
+		t.Fatalf("unexpected PDF fixture streams: %d/%d bytes, %v", len(original[0]), len(original[1]), err)
+	}
+	dir := t.TempDir()
+	checkStreams := func(path string) {
+		t.Helper()
+		got, err := pdfFixtureStreams(fixtureBytes(t, path), true)
+		if err != nil || !bytes.Equal(got[0], original[0]) || !bytes.Equal(got[1], original[1]) {
+			t.Fatalf("%s: active instructions or JPEG changed: %v", filepath.Base(path), err)
+		}
+	}
+	seed := filepath.Join(dir, "04.pdf")
+	writeFixture(t, src, seed, Set(infoCreator, "me"), Set(xmpCreator, "you"))
+	checkStreams(seed)
+	expectFixtureTag(t, read(t, seed, ReadOptions{}), infoCreator, "me")
+	first, added, remove, last := []string{"one", "two"}, []string{"one", "two", "another one"}, []string{"one", "another one"}, []string{"four", "five"}
+	prev := seed
+	for i, step := range []struct {
+		edits          []Edit
+		creator, name  string
+		keywords, aapl []string
+	}{
+		{[]Edit{Delete("PDF:all")}, "you", "", nil, nil},
+		{[]Edit{Set(author, "them")}, "you", "them", nil, nil},
+		{[]Edit{Set(keywords, first), Set(apple, []string{"three", "four"})}, "you", "them", first, []string{"three", "four"}},
+		{[]Edit{Delete("XMP:all")}, "", "", first, []string{"three", "four"}},
+		{[]Edit{Add(keywords, "another one"), Remove(apple, "three")}, "", "", added, []string{"four"}},
+		{[]Edit{Set(author, "us")}, "", "us", added, []string{"four"}},
+		{[]Edit{Remove(keywords, "two"), Add(apple, "five")}, "", "us", remove, last},
+		{[]Edit{Delete("XMP:all")}, "", "", remove, last},
+	} {
+		dst := filepath.Join(dir, fmt.Sprintf("%02d.pdf", i+5))
+		prior := fixtureBytes(t, prev)
+		writeFixture(t, prev, dst, step.edits...)
+		if !bytes.Equal(fixtureBytes(t, prev), prior) {
+			t.Fatalf("%s: changed previous revision", filepath.Base(dst))
+		}
+		checkStreams(dst)
+		doc := read(t, dst, ReadOptions{})
+		for _, v := range []struct {
+			tag  string
+			want []string
+		}{
+			{infoCreator, nil},
+			{xmpCreator, pdfFixtureWant(step.creator)},
+			{author, pdfFixtureWant(step.name)},
+			{keywords, step.keywords},
+			{apple, step.aapl},
+		} {
+			tag, ok := doc.Get(v.tag)
+			if ok != (v.want != nil) || (ok && !slices.Equal(tag.Strings(), v.want)) {
+				t.Fatalf("%s: %s present=%t values=%q, want %q", filepath.Base(dst), v.tag, ok, tag.Strings(), v.want)
+			}
+		}
+		prev = dst
+	}
+	rolled := filepath.Join(dir, "13.pdf")
+	writeFixture(t, prev, rolled, Delete("PDF-update:all"))
+	if !bytes.Equal(fixtureBytes(t, rolled), input) || !bytes.Equal(fixtureBytes(t, src), input) {
+		t.Fatal("rollback or original input differs from the original PDF bytes")
+	}
+}
+
+func pdfFixtureWant(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return []string{value}
 }
