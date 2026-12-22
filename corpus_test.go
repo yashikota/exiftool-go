@@ -97,10 +97,38 @@ func TestCorpusReadWrite(t *testing.T) {
 			dst := filepath.Join(filepath.Dir(src), "out"+filepath.Ext(c.name))
 			// The test files are truncated, as in ExifTool's own tests.
 			opts := WriteOptions{APIOptions: map[string]any{"IgnoreMinorErrors": 1}}
-			res, err := testEngine.WriteFile(context.Background(), src, dst, []Edit{Set("XMP-dc:Title", "コーパス")}, opts)
+			original := fixtureBytes(t, src)
+			edits := []Edit{Set("XMP-dc:Title", "コーパス")}
+			res, err := testEngine.WriteFile(context.Background(), src, dst, edits, opts)
+			if !bytes.Equal(original, fixtureBytes(t, src)) {
+				t.Fatal("WriteFile changed the source")
+			}
 			if !c.writable {
-				if err == nil && res.Changed {
-					t.Errorf("write succeeded: %+v", res)
+				// These upstream fixtures are read-only or require a module
+				// absent from our bundled Perl. A successful no-op must copy
+				// all bytes; an error must leave the destination unpublished.
+				if err == nil {
+					if res.Changed || !bytes.Equal(original, fixtureBytes(t, dst)) {
+						t.Fatal("unsupported write did not produce an exact no-op copy")
+					}
+				} else if _, statErr := os.Lstat(dst); !os.IsNotExist(statErr) {
+					t.Fatalf("failed write published a destination: %v", statErr)
+				}
+
+				// UpdateFile must not replace the original on either path.
+				before, statErr := os.Stat(src)
+				if statErr != nil {
+					t.Fatal(statErr)
+				}
+				res, err = testEngine.UpdateFile(context.Background(), src, edits, opts)
+				after, statErr := os.Stat(src)
+				if statErr != nil {
+					t.Fatal(statErr)
+				}
+				if (err == nil && res.Changed) || !os.SameFile(before, after) ||
+					!before.ModTime().Equal(after.ModTime()) ||
+					!bytes.Equal(original, fixtureBytes(t, src)) {
+					t.Fatal("unsupported in-place update changed the source")
 				}
 				return
 			}
