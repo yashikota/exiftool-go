@@ -179,8 +179,11 @@ sub do_read {
     # Tags that are not requested are not even stored, so the diagnostics
     # are requested explicitly. Exclusions are applied afterwards so that
     # they cannot hide diagnostics either.
-    $et->ImageInfo($req->{path}, [ @tags, 'Error', 'Warning' ]);
-    my $info = $et->GetInfo([ @tags, @exclude ]);
+    my $info = $et->ImageInfo($req->{path}, [ @tags, 'Error', 'Warning' ]);
+    # The all-tags query already asked for every tag. Diagnostics are
+    # filtered below. Keep the separate selection for narrowing, exclusions
+    # or caller-supplied API options, whose behavior may depend on GetInfo.
+    $info = $et->GetInfo([ @tags, @exclude ]) unless @tags == 1 and $tags[0] eq '*' and not @exclude and not %{ $req->{options} || {} };
     local $ExifToolGo::with_data = $req->{binary} ? 1 : 0;
 
     my @out;
