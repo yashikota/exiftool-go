@@ -76,6 +76,8 @@ fmt.Println(res.Changed, res.Warnings)
 - ExifTool が変更すべきものを見つけなかった場合（JPEG に PDF タグを指定した場合など）、`WriteResult.Changed` は false です。警告は `WriteResult.Warnings` に入ります。
 - `PreserveModTime` で元ファイルの更新日時を保持します（`-P` 相当）。
 
+> **PDF のメタデータは安全に消去されません。** [ExifTool は PDF のメタデータを追記方式で更新します](https://github.com/exiftool/exiftool/blob/13.69/html/TagNames/PDF.html)。タグを削除しても、現在のメタデータ表示から消えるだけで、以前の値が出力 PDF 内に残り、復元できることがあります。`-overwrite_original` を指定しても同様です。PDF の墨消しやサニタイズに ExifTool-Go 単体を使用しないでください。
+
 ### v1 からの移行
 
 v2 は API を一新しています。v1 のパッケージ `github.com/yashikota/exiftool-go/pkg/exiftool` は v1 のタグで引き続き使えます。移行するには `github.com/yashikota/exiftool-go/v2` を import してください。`ReadMetadata` は `ReadFile` に、`WriteMetadata`・`SetTag` は `[]Edit` を受け取る `WriteFile`・`UpdateFile` になり、`New` は context と `Config` を受け取ります。

@@ -76,6 +76,8 @@ Edits are queued for a single write: `Set`, `Delete`, `Add` and `Remove` (the la
 - `WriteResult.Changed` is false when ExifTool found nothing to change (for example a PDF tag on a JPEG). Warnings are returned in `WriteResult.Warnings`.
 - `PreserveModTime` keeps the source's modification time, like `-P`.
 
+> **PDF metadata is not securely erased.** [ExifTool writes PDF metadata incrementally](https://github.com/exiftool/exiftool/blob/13.69/html/TagNames/PDF.html). Deleting a tag removes it from the active metadata view, but its previous value may remain recoverable in the output PDF, even with `-overwrite_original`. Do not use ExifTool-Go alone to redact or sanitize PDFs.
+
 ### Upgrading from v1
 
 v2 is a new API. The v1 package `github.com/yashikota/exiftool-go/pkg/exiftool` stays available at the v1 tags; import `github.com/yashikota/exiftool-go/v2` to switch. `ReadMetadata` becomes `ReadFile`, `WriteMetadata`/`SetTag` become `WriteFile`/`UpdateFile` with `[]Edit`, and `New` takes a context and `Config`.
